@@ -1,13 +1,18 @@
-use crate::blockchain::{Block, Blockchain, Transaction};
-use anyhow::{Context, Result};
+use crate::blockchain::{Block, Blockchain, Transaction, CHAIN_ID, SYNC_BATCH_MAX};
+use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use iroh::{endpoint::presets, protocol::Router, Endpoint, EndpointId, SecretKey};
+use iroh::{
+    endpoint::{presets, Connection},
+    protocol::{AcceptError, ProtocolHandler, Router},
+    Endpoint, EndpointId, SecretKey,
+};
 use iroh_gossip::{Event, Gossip, TopicId};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
@@ -16,7 +21,12 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+
+const SYNC_ALPN: &[u8] = b"/orion/sync/2";
+const MAX_SYNC_REQUEST_BYTES: usize = 4 * 1024;
+const MAX_SYNC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SYNC_CONNECTIONS: usize = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
@@ -24,6 +34,7 @@ enum Message {
     Heartbeat {
         node_id: String,
         height: u64,
+        cumulative_work: u128,
         timestamp: u64,
         peers: Vec<String>,
     },
@@ -38,6 +49,11 @@ pub struct Network {
     pub peers: Arc<Mutex<BTreeSet<String>>>,
     active_peers: Arc<AtomicUsize>,
     sender: Arc<Mutex<iroh_gossip::GossipSender>>,
+    endpoint: Endpoint,
+    chain: Arc<Blockchain>,
+    data_dir: PathBuf,
+    sync_lock: Arc<Mutex<()>>,
+    router: Router,
 }
 
 impl Network {
@@ -57,6 +73,135 @@ impl Network {
         self.publish(Message::Block(block)).await
     }
 
+    pub async fn shutdown(&self) -> Result<()> {
+        self.router
+            .shutdown()
+            .await
+            .context("shutting down Iroh router")
+    }
+
+    async fn sync_peer(&self, peer_id: &str) -> Result<bool> {
+        let Ok(_guard) = self.sync_lock.clone().try_lock_owned() else {
+            return Ok(false);
+        };
+        let peer_id = EndpointId::from_str(peer_id).context("invalid peer NodeID")?;
+        if peer_id.to_string() == self.node_id {
+            return Ok(false);
+        }
+        let baseline = self.chain.snapshot().cumulative_work;
+        let staging_path = self.data_dir.join("sync-incoming.jsonl");
+        if staging_path.exists() {
+            fs::remove_file(&staging_path)
+                .context("removing stale chain synchronization archive")?;
+        }
+        let mut archive = fs::File::create(&staging_path)
+            .context("creating temporary chain synchronization archive")?;
+        let mut validator = self.chain.sync_validator();
+        let mut next_height = 1u64;
+        let mut expected_tip = None;
+        let mut expected_work = None;
+
+        loop {
+            let request = SyncRequest {
+                chain_id: CHAIN_ID.to_owned(),
+                start_height: next_height,
+                max_blocks: SYNC_BATCH_MAX as u8,
+            };
+            let response = self.request_blocks(peer_id, request).await?;
+            if response.chain_id != CHAIN_ID || response.start_height != next_height {
+                return Err(anyhow!("peer returned an invalid chain sync page"));
+            }
+            if expected_tip.is_some_and(|height| height != response.tip_height)
+                || expected_work.is_some_and(|work| work != response.cumulative_work)
+            {
+                return Err(anyhow!("peer chain changed during synchronization"));
+            }
+            expected_tip = Some(response.tip_height);
+            expected_work = Some(response.cumulative_work);
+            if response.cumulative_work <= baseline {
+                return Ok(false);
+            }
+            if response.tip_height < next_height
+                || response.blocks.is_empty()
+                || response.blocks.len() > SYNC_BATCH_MAX
+                || next_height + response.blocks.len() as u64 - 1 > response.tip_height
+            {
+                return Err(anyhow!("peer returned an invalid synchronization page"));
+            }
+            validator.validate_page(next_height, &response.blocks)?;
+            for (offset, block) in response.blocks.iter().enumerate() {
+                if block.header.height != next_height + offset as u64 {
+                    return Err(anyhow!("peer returned a non-contiguous block page"));
+                }
+                serde_json::to_writer(&mut archive, block)?;
+                archive.write_all(b"\n")?;
+            }
+            next_height += response.blocks.len() as u64;
+            if next_height > response.tip_height {
+                break;
+            }
+        }
+        archive
+            .sync_all()
+            .context("syncing temporary chain archive")?;
+        drop(archive);
+        let expected_tip = expected_tip.context("missing peer chain height")?;
+        let expected_work = expected_work.context("missing peer cumulative work")?;
+        if next_height != expected_tip.saturating_add(1) {
+            return Err(anyhow!(
+                "peer synchronization ended before its advertised tip"
+            ));
+        }
+        if validator.tip() != (expected_tip, expected_work) {
+            return Err(anyhow!("peer archive does not match advertised chain work"));
+        }
+        let changed = self
+            .chain
+            .replace_from_archive(&staging_path, Some((expected_tip, expected_work)))?;
+        if !changed {
+            return Ok(false);
+        }
+        let applied = self.chain.snapshot();
+        if applied.height != expected_tip || applied.cumulative_work != expected_work {
+            return Err(anyhow!(
+                "validated peer archive does not match the advertised chain tip"
+            ));
+        }
+        Ok(true)
+    }
+
+    async fn request_blocks(
+        &self,
+        peer_id: EndpointId,
+        request: SyncRequest,
+    ) -> Result<SyncResponse> {
+        let connection = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.endpoint.connect(peer_id, SYNC_ALPN),
+        )
+        .await
+        .context("timed out connecting to chain sync peer")?
+        .context("connecting to chain sync peer")?;
+        let (mut send, mut receive) = connection
+            .open_bi()
+            .await
+            .context("opening chain sync stream")?;
+        let request = serde_json::to_vec(&request)?;
+        send.write_all(&request)
+            .await
+            .context("sending chain sync request")?;
+        send.finish().context("finishing chain sync request")?;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            receive.read_to_end(MAX_SYNC_RESPONSE_BYTES),
+        )
+        .await
+        .context("timed out receiving chain sync response")?
+        .context("reading chain sync response")?;
+        connection.close(0u32.into(), b"sync complete");
+        serde_json::from_slice(&response).context("decoding chain sync response")
+    }
+
     async fn publish(&self, message: Message) -> Result<()> {
         self.sender
             .lock()
@@ -64,6 +209,98 @@ impl Network {
             .broadcast(Bytes::from(serde_json::to_vec(&message)?))
             .await
             .context("broadcasting gossip message")?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SyncRequest {
+    chain_id: String,
+    start_height: u64,
+    max_blocks: u8,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SyncResponse {
+    chain_id: String,
+    start_height: u64,
+    tip_height: u64,
+    cumulative_work: u128,
+    blocks: Vec<Block>,
+}
+
+#[derive(Clone)]
+struct SyncProtocol {
+    chain: Arc<Blockchain>,
+    permits: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for SyncProtocol {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SyncProtocol")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProtocolHandler for SyncProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(AcceptError::from_err)?;
+        let result = self.serve(connection).await;
+        drop(permit);
+        result.map_err(|error| AcceptError::from_err(std::io::Error::other(error.to_string())))
+    }
+}
+
+impl SyncProtocol {
+    async fn serve(&self, connection: Connection) -> Result<()> {
+        let (mut send, mut receive) = connection
+            .accept_bi()
+            .await
+            .context("accepting sync stream")?;
+        let request = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            receive.read_to_end(MAX_SYNC_REQUEST_BYTES),
+        )
+        .await
+        .context("timed out receiving sync request")??;
+        let request: SyncRequest =
+            serde_json::from_slice(&request).context("decoding sync request")?;
+        if request.chain_id != CHAIN_ID
+            || request.start_height == 0
+            || request.max_blocks == 0
+            || usize::from(request.max_blocks) > SYNC_BATCH_MAX
+        {
+            return Err(anyhow!("invalid chain sync request"));
+        }
+        let (tip_height, cumulative_work, blocks) = self
+            .chain
+            .export_sync_page(request.start_height, usize::from(request.max_blocks))?;
+        let mut response = SyncResponse {
+            chain_id: CHAIN_ID.to_owned(),
+            start_height: request.start_height,
+            tip_height,
+            cumulative_work,
+            blocks,
+        };
+        let mut encoded = serde_json::to_vec(&response)?;
+        while encoded.len() > MAX_SYNC_RESPONSE_BYTES && !response.blocks.is_empty() {
+            response.blocks.pop();
+            encoded = serde_json::to_vec(&response)?;
+        }
+        if request.start_height <= tip_height && response.blocks.is_empty() {
+            return Err(anyhow!("block exceeds maximum sync response size"));
+        }
+        send.write_all(&encoded)
+            .await
+            .context("writing sync response")?;
+        send.finish().context("finishing sync response")?;
         Ok(())
     }
 }
@@ -111,10 +348,17 @@ pub async fn start(
         .collect::<Result<Vec<_>>>()?;
 
     let gossip = Gossip::builder()
-        .max_message_size(1_048_576)
+        .max_message_size(2 * 1_048_576)
         .spawn(endpoint.clone());
     let router = Router::builder(endpoint)
         .accept(iroh_gossip::ALPN, gossip.clone())
+        .accept(
+            SYNC_ALPN,
+            SyncProtocol {
+                chain: chain.clone(),
+                permits: Arc::new(Semaphore::new(MAX_SYNC_CONNECTIONS)),
+            },
+        )
         .spawn();
     let topic = TopicId::from_bytes(*blake3::hash(b"ORION-EXPERIMENTAL-V2").as_bytes());
     let topic = gossip.subscribe(topic, bootstrap_ids).await?;
@@ -126,9 +370,15 @@ pub async fn start(
         peers: peers.clone(),
         active_peers: active_peers.clone(),
         sender: Arc::new(Mutex::new(sender)),
+        endpoint: router.endpoint().clone(),
+        chain: chain.clone(),
+        data_dir: data_dir.to_path_buf(),
+        sync_lock: Arc::new(Mutex::new(())),
+        router: router.clone(),
     };
 
     let receiver_chain = chain.clone();
+    let receiver_network = network.clone();
     let receiver_peers = peers.clone();
     let receiver_active = active_peers.clone();
     let receiver_node_id = node_id.clone();
@@ -140,7 +390,14 @@ pub async fn start(
                 Ok(Event::NeighborUp(id)) => {
                     neighbors.insert(id.to_string());
                     receiver_active.store(neighbors.len(), Ordering::Relaxed);
-                    receiver_peers.lock().await.insert(id.to_string());
+                    let peer_id = id.to_string();
+                    receiver_peers.lock().await.insert(peer_id.clone());
+                    let synchronizer = receiver_network.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = synchronizer.sync_peer(&peer_id).await {
+                            eprintln!("Neighbor synchronization failed: {error:#}");
+                        }
+                    });
                 }
                 Ok(Event::NeighborDown(id)) => {
                     neighbors.remove(&id.to_string());
@@ -151,9 +408,10 @@ pub async fn start(
                         match message {
                             Message::Heartbeat {
                                 node_id,
+                                height: _,
+                                cumulative_work,
                                 timestamp,
                                 peers: advertised,
-                                ..
                             } => {
                                 let now = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -163,12 +421,23 @@ pub async fn start(
                                     && node_id != receiver_node_id
                                 {
                                     let mut known = receiver_peers.lock().await;
-                                    known.insert(node_id);
+                                    known.insert(node_id.clone());
                                     known.extend(
                                         advertised.into_iter().filter(|id| id != &receiver_node_id),
                                     );
                                     if let Err(error) = persist_peers(&persist_path, &known) {
                                         eprintln!("Failed to save peers.json: {error:#}");
+                                    }
+                                    drop(known);
+                                    if cumulative_work > receiver_chain.snapshot().cumulative_work {
+                                        let synchronizer = receiver_network.clone();
+                                        let peer = node_id.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(error) = synchronizer.sync_peer(&peer).await
+                                            {
+                                                eprintln!("Peer synchronization failed: {error:#}");
+                                            }
+                                        });
                                     }
                                 }
 
@@ -223,6 +492,7 @@ pub async fn start(
                 .publish(Message::Heartbeat {
                     node_id: heartbeat_network.node_id.clone(),
                     height: snapshot.height,
+                    cumulative_work: snapshot.cumulative_work,
                     timestamp,
                     peers,
                 })
@@ -233,13 +503,13 @@ pub async fn start(
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
-    tokio::spawn(async move {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("Failed to listen for shutdown signal: {error}");
-        }
-        if let Err(error) = router.shutdown().await {
-            eprintln!("Iroh shutdown failed: {error:#}");
-        }
-    });
+    for peer in network.known_peers().await {
+        let synchronizer = network.clone();
+        tokio::spawn(async move {
+            if let Err(error) = synchronizer.sync_peer(&peer).await {
+                eprintln!("Initial peer synchronization failed: {error:#}");
+            }
+        });
+    }
     Ok(network)
 }

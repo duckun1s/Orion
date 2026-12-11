@@ -6,12 +6,14 @@ The repository contains an experimental V2 implementation, not a protocol
 specification or a production-ready implementation. V2 has a new chain ID and
 hash domains, rejects old V1 state, archives blocks locally, and replays that
 archive at startup. It tracks cumulative work and can reorganize a supplied
-branch that connects within its retained 50-block window. It still does not
-implement peer-driven chain synchronization, state-root proofs, mDNS, or
-independent wallet signing. Wallet encryption uses AES-GCM with a key derived
-using Argon2id and BLAKE3. No mainnet should launch until the consensus rules
-are frozen, independent implementations pass shared test vectors, and the
-code has undergone security review and adversarial testing.
+branch that connects within its retained 50-block window. It now has an
+experimental Iroh unicast synchronization protocol that downloads and
+validates the full archive from genesis, plus gossip heartbeat-based peer
+discovery. It does not implement state-root proofs, mDNS, or independent wallet
+signing. Wallet encryption uses AES-GCM with a key derived using Argon2id and
+BLAKE3. No mainnet should launch until the consensus rules are frozen,
+independent implementations pass shared test vectors, and the code has
+undergone security review and adversarial testing.
 
 The current implementation is useful for local development and exercising the
 wallet, transaction accounting, PoW, REST API, and iroh gossip paths. It is not
@@ -83,8 +85,9 @@ Persist:
 2. The most recent 50 full blocks, as an operational window rather than the
    sole source of consensus history.
 3. The current experimental implementation stores the canonical full-block
-   archive in `blocks.jsonl` and replays it from genesis. This is not pruned,
-   has no authenticated state root, and is not synchronized from peers.
+   archive in `blocks.jsonl` and replays it from genesis. An Iroh sync protocol
+   can fetch this archive from known peers, but it is not pruned and has no
+   authenticated state root.
 4. Known peer records, kept separate from consensus state.
 
 Write snapshots and block updates atomically (temporary file, sync, rename) or
@@ -111,11 +114,15 @@ for local-network discovery only; it is not internet-wide discovery. Peer
 heartbeats should be signed, rate-limited, expiry-bounded, and treated as
 untrusted hints. A downloaded peer list never establishes peer correctness.
 
-Implement synchronization separately from gossip: request headers, select the
-best valid cumulative-work chain, fetch blocks in bounded batches, validate
-each block and state transition, then commit. Handle partitions, stale peers,
-reorganizations, duplicate messages, and resource limits. The operator must be
-able to run a node without relying on a single bootstrap operator.
+The experimental implementation separates synchronization from gossip: it
+fetches bounded pages of blocks from genesis, validates each block and state
+transition locally, then replaces the archive only when the verified
+cumulative work is strictly greater. Gossip heartbeats can trigger a sync, but
+they are untrusted hints. This path has unit tests, not multi-node fault,
+partition, or adversarial tests. Handle partitions, stale peers,
+reorganizations, duplicate messages, and resource limits before production.
+The operator must be able to run a node without relying on a single bootstrap
+operator.
 
 Zero port forwarding can be a usability target, not a universal service-level
 guarantee. Direct connectivity may fail; relay availability and bandwidth have

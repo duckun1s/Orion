@@ -74,17 +74,19 @@ async fn main() -> Result<()> {
 
     let state = AppState {
         chain,
-        network: net,
-        miner,
+        network: net.clone(),
+        miner: miner.clone(),
         wallet,
     };
-    let api = tokio::spawn(api::serve(state, args.api_address));
-    tokio::select! {
-        result = api => result.context("API task failed")??,
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("waiting for shutdown signal")?;
-        }
-    }
+    let mut api = tokio::spawn(api::serve(state, args.api_address));
+    let outcome = tokio::select! {
+        result = &mut api => result.context("API task failed").and_then(|result| result),
+        signal = tokio::signal::ctrl_c() => signal.context("waiting for shutdown signal"),
+    };
+    miner.running.store(false, Ordering::Relaxed);
+    net.shutdown().await?;
+    api.abort();
+    outcome?;
     Ok(())
 }
 
@@ -96,18 +98,21 @@ fn start_mining(
     status: MinerStatus,
 ) {
     let total_hashes = Arc::new(AtomicU64::new(0));
+    let running = status.running.clone();
     for worker_id in 0..threads {
         let chain = chain.clone();
         let network = network.clone();
         let miner_address = miner_address.clone();
         let total_hashes = total_hashes.clone();
+        let running = running.clone();
         tokio::task::spawn_blocking(move || {
             let mut nonce = worker_id as u64;
-            loop {
+            while running.load(Ordering::Relaxed) {
                 let work = match chain.work() {
                     Ok(work) => work,
                     Err(error) => {
                         eprintln!("Mining work error: {error:#}");
+                        std::thread::sleep(Duration::from_millis(50));
                         continue;
                     }
                 };
@@ -116,6 +121,9 @@ fn start_mining(
                 let mut found = None;
                 let mut hashes = 0u64;
                 for _ in 0..50_000 {
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
                     header.nonce = nonce;
                     nonce = nonce.wrapping_add(threads as u64);
                     let hash = match block_hash(&header) {

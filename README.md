@@ -2,9 +2,10 @@
 
 Orion est un prototype Rust d’une chaîne à comptes avec signatures
 post-quantiques ML-DSA-65, preuve de travail BLAKE3, API REST et propagation
-gossip iroh. **Ce logiciel n’est pas un mainnet audité : n’y envoyez pas de
-fonds réels.** Le protocole V2 est expérimental; synchronisation, découverte,
-engagement d’état et gouvernance ne sont pas finalisés.
+gossip iroh avec synchronisation unicast des blocs depuis genesis.
+**Ce logiciel n’est pas un mainnet audité : n’y envoyez pas de fonds réels.**
+Le protocole V2 reste expérimental; découverte, engagements d’état et
+gouvernance ne sont pas finalisés.
 
 ## Protocole V2 expérimental
 
@@ -12,8 +13,11 @@ V2 utilise un nouvel identifiant de chaîne et de nouveaux domaines de hachage.
 Les données V1 ne sont pas migrées. Sauvegardez-les séparément puis utilisez un
 nouveau répertoire de données avant le premier démarrage V2. Les blocs canoniques
 sont archivés dans `blocks.jsonl` et rejoués depuis genesis au démarrage; les
-50 blocs récents restent dans `blocks_window.json`. L’archive croît sans limite
-et il n’y a pas encore de synchronisation P2P automatique.
+50 blocs récents restent dans `blocks_window.json`. La synchronisation demande
+et valide l’archive complète par pages bornées depuis un pair connu; le
+`state.json` du pair n’est jamais considéré comme une preuve. La validation
+rejoue donc toute la chaîne et peut prendre longtemps. L’archive croît sans
+limite: la fenêtre de 50 blocs ne constitue pas un système d’élagage.
 
 ## Compilation et démarrage
 
@@ -40,7 +44,9 @@ strictement limitée à `127.0.0.1:8080`. `--no-mine` désactive le minage;
 est conservée dans `orion-data/node-secret.key`.
 
 Pour rejoindre un réseau existant, passez au moins un NodeID affiché par un
-nœud déjà connecté :
+nœud déjà connecté. Les NodeID connus sont conservés dans
+`orion-data/peers.json`; les annonces gossip et les heartbeats peuvent ensuite
+enrichir cette liste et déclencher une synchronisation :
 
 ```sh
 ./target/release/orion-node --peer <NODE_ID>
@@ -50,9 +56,10 @@ Le binaire Windows précompilé est `orion.exe`; lancez-le dans PowerShell avec
 `.\orion.exe --threads 1`. Le binaire Linux précompilé est `orion-linux`;
 utilisez `./orion-linux --threads 1`.
 
-Sans pair d’amorçage connu, iroh ne peut pas découvrir spontanément ce réseau.
-Le NAT traversal peut utiliser les relais configurés par iroh; leur disponibilité
-n’est pas garantie gratuitement ni sans connexion Internet.
+Sans pair d’amorçage connu, le nœud ne peut pas découvrir spontanément ce
+réseau: il n’y a pas de mDNS ni de service bootstrap public. Le NAT traversal
+peut utiliser les relais configurés par iroh; leur disponibilité n’est pas
+garantie gratuitement ni sans connexion Internet.
 
 ### Windows et compilation croisée depuis Linux
 
@@ -120,11 +127,13 @@ son wallet local déverrouillé.
 
 ## Limites importantes
 
-La chaîne rejoue son archive locale et comporte un choix de branche par travail
-cumulé, mais les pairs ne synchronisent pas encore automatiquement les blocs.
-Il n’existe pas de snapshot avec preuve d’état, de découverte mDNS ou de
-bootstrap public exploité. `peers.json` et le gossip sont des mécanismes
-expérimentaux, pas une garantie de disponibilité ou de convergence. Une
-compilation réussie ne certifie pas la sécurité du consensus ni l’aptitude à
-recevoir des fonds. Voir
+La synchronisation P2P, le choix de branche par travail cumulé et la reprise
+après réorganisation sont expérimentaux et n’ont pas subi de tests multi-nœuds
+ou d’audit indépendant. Il n’existe ni snapshot avec preuve d’état, ni
+découverte mDNS, ni bootstrap public exploité. `peers.json` et le gossip ne
+garantissent pas la disponibilité ou la convergence. Le wallet accepte un mot
+de passe vide si l’utilisateur appuie sur Entrée; ce mode n’est pas sûr pour
+des fonds réels. L’API n’a pas d’authentification et `/wallet/new` renvoie une
+nouvelle clé privée. Une compilation réussie ne certifie pas la sécurité du
+consensus ni l’aptitude à recevoir des fonds. Voir
 [la conception et les critères de lancement](docs/production-architecture.md).

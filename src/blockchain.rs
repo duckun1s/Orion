@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -17,6 +17,8 @@ pub const MAX_MEMO_BYTES: usize = 1_024;
 const MAX_TXS: usize = 128;
 const WINDOW: usize = 50;
 const INITIAL_BITS: u16 = 22;
+const MAX_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+pub const SYNC_BATCH_MAX: usize = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Transaction {
@@ -67,7 +69,7 @@ impl Transaction {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
     pub height: u64,
     pub previous_hash: String,
@@ -87,7 +89,7 @@ pub struct Block {
     pub cumulative_work: u128,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub balance: u64,
     pub nonce: u64,
@@ -101,7 +103,7 @@ pub struct Work {
     pub expires_at: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainSnapshot {
     pub height: u64,
     pub current_hash: String,
@@ -130,6 +132,7 @@ struct Inner {
     mempool: Vec<Transaction>,
     jobs: BTreeMap<String, Work>,
     initial_bits: u16,
+    block_offsets: Vec<u64>,
 }
 
 pub struct Blockchain {
@@ -146,12 +149,13 @@ impl Blockchain {
         fs::create_dir_all(data_dir)?;
         let state_path = data_dir.join("state.json");
         let archive_path = data_dir.join("blocks.jsonl");
+        let reorg_path = data_dir.join("reorg_in_progress");
         if !archive_path.exists() && state_path.exists() {
             return Err(anyhow!(
                 "V1 state cannot be migrated safely: back up and remove the old data directory to start Orion V2"
             ));
         }
-        if state_path.exists() {
+        let persisted = if state_path.exists() {
             let persisted: PersistedState =
                 serde_json::from_slice(&fs::read(&state_path).context("reading state.json")?)
                     .context(
@@ -165,12 +169,31 @@ impl Blockchain {
                     "genesis difficulty does not match the stored chain"
                 ));
             }
-        }
-        let (snapshot, blocks) = if archive_path.exists() {
-            replay_archive(&archive_path, initial_bits)?
+            Some(persisted)
+        } else {
+            None
+        };
+        let (snapshot, blocks, block_offsets) = if archive_path.exists() {
+            replay_archive(
+                &archive_path,
+                initial_bits,
+                if reorg_path.exists() {
+                    None
+                } else {
+                    persisted.as_ref().map(|state| &state.snapshot)
+                },
+            )?
         } else {
             File::create(&archive_path).context("creating canonical block archive")?;
-            (genesis_snapshot(initial_bits), VecDeque::new())
+            if persisted
+                .as_ref()
+                .is_some_and(|state| state.snapshot.height > 0)
+            {
+                return Err(anyhow!(
+                    "state snapshot is ahead of the empty canonical block archive"
+                ));
+            }
+            (genesis_snapshot(initial_bits), VecDeque::new(), Vec::new())
         };
         let chain = Self {
             data_dir: data_dir.to_path_buf(),
@@ -180,9 +203,13 @@ impl Blockchain {
                 mempool: Vec::new(),
                 jobs: BTreeMap::new(),
                 initial_bits,
+                block_offsets,
             }),
         };
         chain.persist()?;
+        if reorg_path.exists() {
+            fs::remove_file(reorg_path).context("clearing recovered reorganization marker")?;
+        }
         Ok(chain)
     }
 
@@ -218,6 +245,123 @@ impl Blockchain {
             .flat_map(|block| block.transactions.iter().rev().cloned())
             .take(limit.min(1_000))
             .collect()
+    }
+
+    pub fn export_sync_page(
+        &self,
+        start_height: u64,
+        limit: usize,
+    ) -> Result<(u64, u128, Vec<Block>)> {
+        if start_height == 0 || limit == 0 || limit > SYNC_BATCH_MAX {
+            return Err(anyhow!("invalid block export range"));
+        }
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        if start_height > inner.snapshot.height {
+            return Ok((
+                inner.snapshot.height,
+                inner.snapshot.cumulative_work,
+                Vec::new(),
+            ));
+        }
+        let start =
+            usize::try_from(start_height - 1).context("block height exceeds platform range")?;
+        let end = start.saturating_add(limit).min(inner.block_offsets.len());
+        let height = inner.snapshot.height;
+        let cumulative_work = inner.snapshot.cumulative_work;
+        let mut archive = File::open(self.data_dir.join("blocks.jsonl"))
+            .context("opening canonical block archive for export")?;
+        let mut blocks = Vec::with_capacity(end.saturating_sub(start));
+        for offset in &inner.block_offsets[start..end] {
+            archive.seek(SeekFrom::Start(*offset))?;
+            let mut line = Vec::new();
+            BufReader::new(&mut archive).read_until(b'\n', &mut line)?;
+            let block = serde_json::from_slice(&line).context("decoding archived block")?;
+            blocks.push(block);
+        }
+        Ok((height, cumulative_work, blocks))
+    }
+
+    pub fn replace_from_archive(
+        &self,
+        candidate_path: &Path,
+        expected_tip: Option<(u64, u128)>,
+    ) -> Result<bool> {
+        if candidate_path == self.data_dir.join("blocks.jsonl") {
+            return Err(anyhow!("candidate archive must be a separate file"));
+        }
+        let initial_bits = self
+            .inner
+            .lock()
+            .expect("chain mutex poisoned")
+            .initial_bits;
+        let (candidate_snapshot, candidate_blocks, candidate_offsets) =
+            replay_archive(candidate_path, initial_bits, None)?;
+        if expected_tip.is_some_and(|(height, work)| {
+            candidate_snapshot.height != height || candidate_snapshot.cumulative_work != work
+        }) {
+            return Err(anyhow!(
+                "candidate archive does not match the advertised chain tip"
+            ));
+        }
+        let mut inner = self.inner.lock().expect("chain mutex poisoned");
+        if candidate_snapshot.cumulative_work <= inner.snapshot.cumulative_work {
+            return Ok(false);
+        }
+
+        let canonical_path = self.data_dir.join("blocks.jsonl");
+        let fork_height = common_prefix_height(&canonical_path, candidate_path)?;
+        let mut mempool = inner.mempool.clone();
+        let mut old_archive = BufReader::new(File::open(&canonical_path)?);
+        let mut old_height = 0u64;
+        let mut old_line = Vec::new();
+        loop {
+            old_line.clear();
+            if old_archive.read_until(b'\n', &mut old_line)? == 0 {
+                break;
+            }
+            old_height += 1;
+            if old_height <= fork_height {
+                continue;
+            }
+            let block: Block = serde_json::from_slice(&old_line)
+                .context("decoding old canonical block during reorganization")?;
+            for tx in block.transactions {
+                if mempool.len() >= MAX_TXS {
+                    break;
+                }
+                if validate_pool_transaction(&candidate_snapshot, &mempool, &tx).is_ok() {
+                    mempool.push(tx);
+                }
+            }
+            if mempool.len() >= MAX_TXS {
+                break;
+            }
+        }
+
+        let marker_path = self.data_dir.join("reorg_in_progress");
+        let marker = File::create(&marker_path).context("creating reorganization marker")?;
+        marker.sync_all().context("syncing reorganization marker")?;
+        fs::rename(candidate_path, &canonical_path)
+            .context("installing validated synchronized archive")?;
+        inner.snapshot = candidate_snapshot;
+        inner.blocks = candidate_blocks;
+        inner.block_offsets = candidate_offsets;
+        inner.mempool = mempool;
+        inner.jobs.clear();
+        self.persist_locked(&inner)?;
+        fs::remove_file(marker_path).context("clearing reorganization marker")?;
+        Ok(true)
+    }
+
+    pub fn sync_validator(&self) -> SyncValidator {
+        let initial_bits = self
+            .inner
+            .lock()
+            .expect("chain mutex poisoned")
+            .initial_bits;
+        SyncValidator {
+            snapshot: genesis_snapshot(initial_bits),
+        }
     }
 
     pub fn add_transaction(&self, tx: Transaction) -> Result<()> {
@@ -304,7 +448,7 @@ impl Blockchain {
         let mut inner = self.inner.lock().expect("chain mutex poisoned");
         let mut candidate = inner.snapshot.clone();
         apply_block(&mut candidate, &block)?;
-        append_archive_block(&self.data_dir.join("blocks.jsonl"), &block)?;
+        let block_offset = append_archive_block(&self.data_dir.join("blocks.jsonl"), &block)?;
         inner.snapshot = candidate;
         let included: std::collections::BTreeSet<_> = block
             .transactions
@@ -316,6 +460,7 @@ impl Blockchain {
             .retain(|tx| tx.id().map_or(true, |id| !included.contains(&id)));
         inner.jobs.clear();
         inner.blocks.push_back(block);
+        inner.block_offsets.push(block_offset);
         while inner.blocks.len() > WINDOW {
             inner.blocks.pop_front();
         }
@@ -345,31 +490,14 @@ impl Blockchain {
             ));
         }
 
-        let mut candidate = inner.snapshot.clone();
-        while candidate.height > fork_height {
-            let block = inner
-                .blocks
-                .iter()
-                .find(|block| block.header.height == candidate.height)
-                .ok_or_else(|| anyhow!("cannot reorganize beyond the retained block window"))?;
-            undo_block(&mut candidate.accounts, block)?;
-            candidate.headers.pop();
-            candidate.height -= 1;
-            candidate.current_hash = block.header.previous_hash.clone();
-        }
+        let mut candidate = replay_archive_prefix(
+            &self.data_dir.join("blocks.jsonl"),
+            inner.initial_bits,
+            fork_height,
+        )?;
         if candidate.current_hash != *fork_hash {
             return Err(anyhow!("branch does not connect to the retained chain"));
         }
-        candidate.cumulative_work = inner
-            .blocks
-            .iter()
-            .find(|block| block.header.height == fork_height)
-            .map_or(0, |block| block.cumulative_work);
-        candidate.target_zero_bits = if candidate.headers.is_empty() {
-            inner.initial_bits
-        } else {
-            target_after_headers(&candidate.headers, inner.initial_bits)
-        };
 
         for block in &branch {
             validate_block_shape(&candidate, block).with_context(|| {
@@ -419,7 +547,11 @@ impl Blockchain {
         while replacement_blocks.len() > WINDOW {
             replacement_blocks.pop_front();
         }
-        rewrite_archive(&self.data_dir.join("blocks.jsonl"), fork_height, &branch)?;
+        let marker_path = self.data_dir.join("reorg_in_progress");
+        let marker = File::create(&marker_path).context("creating reorganization marker")?;
+        marker.sync_all().context("syncing reorganization marker")?;
+        let block_offsets =
+            rewrite_archive(&self.data_dir.join("blocks.jsonl"), fork_height, &branch)?;
 
         let mut pending = inner.mempool.clone();
         pending.extend(
@@ -445,8 +577,10 @@ impl Blockchain {
         }
         inner.snapshot = candidate;
         inner.blocks = replacement_blocks;
+        inner.block_offsets = block_offsets;
         inner.jobs.clear();
         self.persist_locked(&inner)?;
+        fs::remove_file(marker_path).context("clearing reorganization marker")?;
         Ok(true)
     }
 
@@ -484,25 +618,111 @@ fn genesis_snapshot(initial_bits: u16) -> ChainSnapshot {
     }
 }
 
-fn replay_archive(path: &Path, initial_bits: u16) -> Result<(ChainSnapshot, VecDeque<Block>)> {
+pub struct SyncValidator {
+    snapshot: ChainSnapshot,
+}
+
+impl SyncValidator {
+    pub fn validate_page(&mut self, start_height: u64, blocks: &[Block]) -> Result<()> {
+        if blocks.is_empty() || start_height != self.snapshot.height.saturating_add(1) {
+            return Err(anyhow!("non-contiguous chain synchronization page"));
+        }
+        let mut candidate = self.snapshot.clone();
+        for block in blocks {
+            apply_block(&mut candidate, block).with_context(|| {
+                format!("invalid synchronized block at {}", block.header.height)
+            })?;
+        }
+        self.snapshot = candidate;
+        Ok(())
+    }
+
+    pub fn tip(&self) -> (u64, u128) {
+        (self.snapshot.height, self.snapshot.cumulative_work)
+    }
+}
+
+fn replay_archive(
+    path: &Path,
+    initial_bits: u16,
+    cached_snapshot: Option<&ChainSnapshot>,
+) -> Result<(ChainSnapshot, VecDeque<Block>, Vec<u64>)> {
     let file = File::open(path).context("opening canonical block archive")?;
     let mut snapshot = genesis_snapshot(initial_bits);
+    if cached_snapshot.is_some_and(|cached| cached.height == 0 && cached != &snapshot) {
+        return Err(anyhow!("cached genesis state does not match the chain"));
+    }
     let mut window = VecDeque::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.context("reading canonical block archive")?;
+    let mut offsets = Vec::new();
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut index = 0usize;
+    loop {
+        let offset = reader
+            .stream_position()
+            .context("locating block in canonical archive")?;
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .context("reading canonical block archive")?
+            == 0
+        {
+            break;
+        }
+        offsets.push(offset);
+        let line = std::str::from_utf8(&line).context("block archive is not UTF-8")?;
+        let line = line.trim_end_matches('\n');
         if line.is_empty() {
             return Err(anyhow!("empty line in canonical block archive"));
         }
-        let block: Block = serde_json::from_str(&line)
+        let block: Block = serde_json::from_str(line)
             .with_context(|| format!("invalid archived block at height {}", index + 1))?;
         apply_block(&mut snapshot, &block)
             .with_context(|| format!("invalid archived block at height {}", index + 1))?;
+        if cached_snapshot
+            .is_some_and(|cached| cached.height == snapshot.height && cached != &snapshot)
+        {
+            return Err(anyhow!(
+                "cached state does not match the canonical archive at height {}",
+                snapshot.height
+            ));
+        }
         window.push_back(block);
         if window.len() > WINDOW {
             window.pop_front();
         }
+        index += 1;
     }
-    Ok((snapshot, window))
+    if cached_snapshot.is_some_and(|cached| cached.height > snapshot.height) {
+        return Err(anyhow!(
+            "cached state is ahead of the canonical block archive"
+        ));
+    }
+    Ok((snapshot, window, offsets))
+}
+
+fn replay_archive_prefix(path: &Path, initial_bits: u16, height: u64) -> Result<ChainSnapshot> {
+    let mut snapshot = genesis_snapshot(initial_bits);
+    if height == 0 {
+        return Ok(snapshot);
+    }
+    let file = File::open(path).context("opening block archive for fork replay")?;
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        if snapshot.height == height {
+            break;
+        }
+        let line = line.context("reading block archive for fork replay")?;
+        let block: Block = serde_json::from_str(&line)
+            .with_context(|| format!("invalid archived block at height {}", index + 1))?;
+        apply_block(&mut snapshot, &block)
+            .with_context(|| format!("invalid archived block at height {}", index + 1))?;
+    }
+    if snapshot.height != height {
+        return Err(anyhow!(
+            "canonical archive does not contain fork height {height}"
+        ));
+    }
+    Ok(snapshot)
 }
 
 fn apply_block(snapshot: &mut ChainSnapshot, block: &Block) -> Result<()> {
@@ -538,30 +758,33 @@ fn apply_block(snapshot: &mut ChainSnapshot, block: &Block) -> Result<()> {
     Ok(())
 }
 
-fn append_archive_block(path: &Path, block: &Block) -> Result<()> {
+fn append_archive_block(path: &Path, block: &Block) -> Result<u64> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .context("opening canonical block archive for append")?;
+    let offset = file.metadata()?.len();
     serde_json::to_writer(&mut file, block).context("serializing canonical block")?;
     file.write_all(b"\n")
         .context("writing canonical block separator")?;
     file.sync_all().context("syncing canonical block archive")?;
-    Ok(())
+    Ok(offset)
 }
 
-fn rewrite_archive(path: &Path, fork_height: u64, branch: &[Block]) -> Result<()> {
+fn rewrite_archive(path: &Path, fork_height: u64, branch: &[Block]) -> Result<Vec<u64>> {
     let temp_path = path.with_extension("jsonl.tmp");
     let input = File::open(path).context("opening block archive for reorganization")?;
     let mut output = File::create(&temp_path).context("creating reorganized block archive")?;
     let mut copied_height = 0;
+    let mut block_offsets = Vec::new();
     for (index, line) in BufReader::new(input).lines().enumerate() {
         let height = index as u64 + 1;
         if height > fork_height {
             break;
         }
         let line = line.context("reading block archive during reorganization")?;
+        block_offsets.push(output.stream_position()?);
         output
             .write_all(line.as_bytes())
             .context("copying canonical block during reorganization")?;
@@ -576,6 +799,7 @@ fn rewrite_archive(path: &Path, fork_height: u64, branch: &[Block]) -> Result<()
         ));
     }
     for block in branch {
+        block_offsets.push(output.stream_position()?);
         serde_json::to_writer(&mut output, block)
             .context("serializing reorganized canonical block")?;
         output
@@ -586,7 +810,33 @@ fn rewrite_archive(path: &Path, fork_height: u64, branch: &[Block]) -> Result<()
         .sync_all()
         .context("syncing reorganized block archive")?;
     fs::rename(&temp_path, path).context("installing reorganized block archive")?;
-    Ok(())
+    Ok(block_offsets)
+}
+
+fn common_prefix_height(left_path: &Path, right_path: &Path) -> Result<u64> {
+    let mut left = BufReader::new(File::open(left_path)?);
+    let mut right = BufReader::new(File::open(right_path)?);
+    let mut left_line = Vec::new();
+    let mut right_line = Vec::new();
+    let mut common = 0u64;
+    loop {
+        left_line.clear();
+        right_line.clear();
+        let left_read = left.read_until(b'\n', &mut left_line)?;
+        let right_read = right.read_until(b'\n', &mut right_line)?;
+        if left_read == 0 || right_read == 0 {
+            break;
+        }
+        let left_block: Block = serde_json::from_slice(&left_line)
+            .context("decoding current chain while comparing archives")?;
+        let right_block: Block = serde_json::from_slice(&right_line)
+            .context("decoding candidate chain while comparing archives")?;
+        if left_block.hash != right_block.hash {
+            break;
+        }
+        common += 1;
+    }
+    Ok(common)
 }
 
 pub fn make_transaction(
@@ -784,41 +1034,6 @@ fn apply_transaction(accounts: &mut BTreeMap<String, Account>, tx: &Transaction)
     Ok(())
 }
 
-fn undo_block(accounts: &mut BTreeMap<String, Account>, block: &Block) -> Result<()> {
-    let miner = accounts
-        .get_mut(&block.header.miner_address)
-        .ok_or_else(|| anyhow!("missing miner account while undoing block"))?;
-    miner.balance = miner
-        .balance
-        .checked_sub(REWARD)
-        .ok_or_else(|| anyhow!("invalid miner reward while undoing block"))?;
-    for tx in block.transactions.iter().rev() {
-        let recipient = accounts
-            .get_mut(&tx.recipient)
-            .ok_or_else(|| anyhow!("missing recipient while undoing transaction"))?;
-        recipient.balance = recipient
-            .balance
-            .checked_sub(tx.amount)
-            .ok_or_else(|| anyhow!("invalid recipient balance while undoing transaction"))?;
-        let sender = accounts
-            .get_mut(&tx.sender)
-            .ok_or_else(|| anyhow!("missing sender while undoing transaction"))?;
-        sender.balance = sender
-            .balance
-            .checked_add(
-                tx.amount
-                    .checked_add(burn_for(&tx.memo))
-                    .ok_or_else(|| anyhow!("amount overflow"))?,
-            )
-            .ok_or_else(|| anyhow!("balance overflow while undoing transaction"))?;
-        sender.nonce = sender
-            .nonce
-            .checked_sub(1)
-            .ok_or_else(|| anyhow!("invalid nonce while undoing transaction"))?;
-    }
-    Ok(())
-}
-
 fn validate_address(address: &str) -> Result<()> {
     if address.len() != 68
         || !address.starts_with("orn1")
@@ -830,6 +1045,10 @@ fn validate_address(address: &str) -> Result<()> {
 }
 
 fn validate_block_shape(snapshot: &ChainSnapshot, block: &Block) -> Result<()> {
+    anyhow::ensure!(
+        serde_json::to_vec(block)?.len() <= MAX_BLOCK_BYTES,
+        "block exceeds maximum serialized size"
+    );
     anyhow::ensure!(
         block.header.height == snapshot.height + 1,
         "invalid block height"
@@ -881,14 +1100,6 @@ fn retarget(headers: &[BlockHeader], current: u16) -> u16 {
     } else {
         current
     }
-}
-
-fn target_after_headers(headers: &[BlockHeader], initial_bits: u16) -> u16 {
-    let mut target = initial_bits;
-    for end in (10..=headers.len()).step_by(10) {
-        target = retarget(&headers[..end], target);
-    }
-    target
 }
 
 fn now() -> Result<u64> {
@@ -1052,6 +1263,7 @@ mod tests {
         }
         assert_eq!(chain.snapshot().cumulative_work, 4);
         assert_eq!(chain.balance(&canonical_miner.address).balance, 2 * REWARD);
+        let old_cache = fs::read(directory.join("state.json")).unwrap();
 
         let mut fork_snapshot = ChainSnapshot {
             height: 0,
@@ -1070,6 +1282,8 @@ mod tests {
         assert_eq!(chain.balance(&canonical_miner.address).balance, 0);
         assert_eq!(chain.balance(&fork_miner.address).balance, 3 * REWARD);
         assert!(!chain.accept_branch(branch[..2].to_vec()).unwrap());
+        fs::write(directory.join("state.json"), old_cache).unwrap();
+        File::create(directory.join("reorg_in_progress")).unwrap();
         drop(chain);
         let reopened = Blockchain::open_with_initial_bits(&directory, 1).unwrap();
         assert_eq!(reopened.snapshot().height, 3);
@@ -1077,6 +1291,94 @@ mod tests {
         assert_eq!(reopened.balance(&fork_miner.address).balance, 3 * REWARD);
         drop(reopened);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn reorganization_requeues_transactions_missing_from_the_new_branch() {
+        let directory = std::env::temp_dir().join(format!(
+            "orion-mempool-reorg-test-{}-{}",
+            std::process::id(),
+            now().unwrap()
+        ));
+        let chain = Blockchain::open_with_initial_bits(&directory, 1).unwrap();
+        let sender = crypto::new_wallet();
+        let recipient = crypto::new_wallet();
+        let old_miner = crypto::new_wallet();
+        let fork_miner = crypto::new_wallet();
+
+        let first_block = mine_branch_block(&mut genesis_snapshot(1), &sender.address);
+        chain.accept_block(first_block.clone()).unwrap();
+
+        let tx = make_transaction(
+            &sender,
+            recipient.address.clone(),
+            900_000,
+            0,
+            String::new(),
+        )
+        .unwrap();
+        chain.add_transaction(tx.clone()).unwrap();
+        let work = chain.work().unwrap();
+        let mut header = work.header.clone();
+        header.miner_address = old_miner.address.clone();
+        let nonce = (0..u64::MAX)
+            .find(|nonce| {
+                header.nonce = *nonce;
+                let hash = block_hash(&header).unwrap();
+                has_leading_zero_bits(&hash, header.target_zero_bits)
+            })
+            .unwrap();
+        chain
+            .submit_work(
+                &work.job_id,
+                &old_miner.address,
+                nonce,
+                work.header.timestamp,
+            )
+            .unwrap();
+        let (_, _, exported) = chain.export_sync_page(2, 1).unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].header.height, 2);
+
+        let mut fork_snapshot =
+            replay_archive_prefix(&directory.join("blocks.jsonl"), 1, 1).unwrap();
+        let fork: Vec<_> = (0..2)
+            .map(|_| mine_branch_block(&mut fork_snapshot, &fork_miner.address))
+            .collect();
+        let candidate_path = directory.join("candidate.jsonl");
+        let mut candidate = File::create(&candidate_path).unwrap();
+        for block in std::iter::once(&first_block).chain(fork.iter()) {
+            serde_json::to_writer(&mut candidate, block).unwrap();
+            candidate.write_all(b"\n").unwrap();
+        }
+        candidate.sync_all().unwrap();
+        assert!(chain
+            .replace_from_archive(&candidate_path, Some((3, 6)))
+            .unwrap());
+        let requeued = chain.work().unwrap().transactions;
+        assert_eq!(requeued.len(), 1);
+        assert_eq!(requeued[0].id().unwrap(), tx.id().unwrap());
+
+        drop(chain);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn sync_validator_rejects_bad_pages_without_advancing() {
+        let mut validator = SyncValidator {
+            snapshot: genesis_snapshot(1),
+        };
+        let mut snapshot = genesis_snapshot(1);
+        let first = mine_branch_block(
+            &mut snapshot,
+            "orn1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let mut invalid = first.clone();
+        invalid.cumulative_work += 1;
+        assert!(validator.validate_page(1, &[invalid]).is_err());
+        assert_eq!(validator.tip(), (0, 0));
+        validator.validate_page(1, &[first]).unwrap();
+        assert_eq!(validator.tip(), (1, 2));
     }
 
     #[test]
