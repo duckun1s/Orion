@@ -42,3 +42,38 @@ test("SDK preserves custom base URL string configuration", async () => {
     global.fetch = originalFetch;
   }
 });
+
+test("SDK exposes block, transaction, and address-history explorer routes", async () => {
+  const originalFetch = global.fetch;
+  const urls = [];
+  global.fetch = async (url, options) => {
+    urls.push({ url, options });
+    return { ok: true, json: async () => ({}) };
+  };
+
+  try {
+    const sdk = createOrionSDK({ apiToken: "explorer-token" });
+    await sdk.getLatestBlock();
+    await sdk.getBlockByHeight(12);
+    await sdk.getBlockByHash("ab".repeat(32));
+    await sdk.getTransaction("cd".repeat(32));
+    await sdk.getAddressTransactions("orn1abc", 25);
+    assert.deepEqual(
+      urls.map(({ url }) => url),
+      [
+        "http://127.0.0.1:8080/block/latest",
+        "http://127.0.0.1:8080/block/12",
+        `http://127.0.0.1:8080/block/hash/${"ab".repeat(32)}`,
+        `http://127.0.0.1:8080/tx/${"cd".repeat(32)}`,
+        "http://127.0.0.1:8080/address/orn1abc/txs?limit=25",
+      ],
+    );
+    assert.ok(
+      urls.every(
+        ({ options }) => options.headers.Authorization === "Bearer explorer-token",
+      ),
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

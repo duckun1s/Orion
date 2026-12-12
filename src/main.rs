@@ -2,6 +2,7 @@ mod api;
 mod blockchain;
 mod crypto;
 mod network;
+mod storage;
 
 use anyhow::{Context, Result};
 use api::{AppState, MinerStatus};
@@ -39,12 +40,10 @@ struct Args {
     no_mdns: bool,
     #[arg(long, help = "Disable global Mainline DHT peer discovery")]
     no_dht: bool,
-    #[arg(long, default_value_t = default_api_address())]
-    api_address: SocketAddr,
+    #[arg(long, default_value_t = 8080)]
+    api_port: u16,
     #[arg(long, default_value = "orion-data")]
     data_dir: PathBuf,
-    #[arg(long)]
-    wallet_path: Option<PathBuf>,
     #[arg(long, help = "Retain the complete block history from genesis")]
     archive: bool,
     #[arg(
@@ -54,10 +53,6 @@ struct Args {
     insecure_empty_pass: bool,
 }
 
-fn default_api_address() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)
-}
-
 fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -65,12 +60,10 @@ fn default_threads() -> usize {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let exe = std::env::current_exe().context("locating executable")?;
-    let wallet_path = args.wallet_path.unwrap_or(
-        exe.parent()
-            .context("executable has no parent directory")?
-            .join("wallet.json"),
-    );
+    if args.api_port != 0 && args.api_port < 1024 {
+        anyhow::bail!("--api-port must be 0 or at least 1024");
+    }
+    let wallet_path = args.data_dir.join("wallet.json");
     let (wallet, wallet_password) =
         crypto::load_or_create_wallet(&wallet_path, args.insecure_empty_pass)?;
     println!("Wallet: {}", wallet.address);
@@ -115,7 +108,8 @@ async fn main() -> Result<()> {
         insecure_empty_pass: args.insecure_empty_pass,
         api_token: Arc::new(api_token),
     };
-    let mut api = tokio::spawn(api::serve(state, args.api_address));
+    let api_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.api_port);
+    let mut api = tokio::spawn(api::serve(state, api_address));
     let outcome = tokio::select! {
         result = &mut api => result.context("API task failed").and_then(|result| result),
         signal = tokio::signal::ctrl_c() => signal.context("waiting for shutdown signal"),

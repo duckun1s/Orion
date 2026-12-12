@@ -1,6 +1,7 @@
 use crate::blockchain::{
     Account, Block, Blockchain, SyncHeader, Transaction, CHAIN_ID, SYNC_BATCH_MAX,
 };
+use crate::storage::restrict_file_permissions;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use iroh::{
@@ -16,7 +17,8 @@ use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
     str::FromStr,
@@ -1306,12 +1308,15 @@ pub async fn start(
         SecretKey::from_bytes(&bytes)
     } else {
         let key = SecretKey::generate();
-        fs::write(&node_key_path, key.to_bytes()).context("writing iroh node key")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&node_key_path, fs::Permissions::from_mode(0o600))?;
-        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&node_key_path)
+            .context("creating iroh node key file")?;
+        restrict_file_permissions(&file, 0o600, "node identity key");
+        file.write_all(&key.to_bytes())
+            .context("writing iroh node key")?;
+        file.sync_all().context("syncing iroh node key")?;
         key
     };
     let discovery_key = node_key.clone();

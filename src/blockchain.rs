@@ -34,6 +34,15 @@ pub struct Transaction {
     pub signature: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct TransactionRecord {
+    pub hash: String,
+    pub transaction: Transaction,
+    pub status: String,
+    pub block_height: Option<u64>,
+    pub confirmations: u64,
+}
+
 fn validate_state_snapshot(snapshot: &ChainSnapshot, initial_bits: u16) -> Result<()> {
     if snapshot.height == 0 {
         anyhow::ensure!(
@@ -363,6 +372,120 @@ impl Blockchain {
             .flat_map(|block| block.transactions.iter().rev().cloned())
             .take(limit.min(1_000))
             .collect()
+    }
+
+    pub fn latest_block(&self) -> Result<Option<Block>> {
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        read_stored_block(
+            &self.data_dir.join("blocks.jsonl"),
+            &inner,
+            inner.snapshot.height,
+        )
+    }
+
+    pub fn block_by_height(&self, height: u64) -> Result<Option<Block>> {
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        read_stored_block(&self.data_dir.join("blocks.jsonl"), &inner, height)
+    }
+
+    pub fn block_by_hash(&self, hash: &str) -> Result<Option<Block>> {
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        let mut archive = File::open(self.data_dir.join("blocks.jsonl"))
+            .context("opening block archive for hash lookup")?;
+        for offset in inner.block_offsets.iter().rev() {
+            let block = read_archived_block(&mut archive, *offset)?;
+            if block.hash.eq_ignore_ascii_case(hash) {
+                return Ok(Some(block));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn transaction_by_hash(&self, hash: &str) -> Result<Option<TransactionRecord>> {
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        for transaction in &inner.mempool {
+            if transaction_hash(transaction)?.eq_ignore_ascii_case(hash) {
+                return Ok(Some(TransactionRecord {
+                    hash: transaction_hash(transaction)?,
+                    transaction: transaction.clone(),
+                    status: "pending".to_owned(),
+                    block_height: None,
+                    confirmations: 0,
+                }));
+            }
+        }
+        let mut archive = File::open(self.data_dir.join("blocks.jsonl"))
+            .context("opening block archive for transaction lookup")?;
+        for (index, offset) in inner.block_offsets.iter().enumerate().rev() {
+            let block = read_archived_block(&mut archive, *offset)?;
+            for transaction in block.transactions.iter().rev() {
+                let transaction_id = transaction_hash(transaction)?;
+                if transaction_id.eq_ignore_ascii_case(hash) {
+                    return Ok(Some(TransactionRecord {
+                        hash: transaction_id,
+                        transaction: transaction.clone(),
+                        status: "confirmed".to_owned(),
+                        block_height: Some(inner.checkpoint.height + index as u64 + 1),
+                        confirmations: inner.snapshot.height
+                            - (inner.checkpoint.height + index as u64 + 1)
+                            + 1,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn address_transactions(
+        &self,
+        address: &str,
+        limit: usize,
+    ) -> Result<Vec<TransactionRecord>> {
+        validate_address(address)?;
+        let limit = limit.min(1_000);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        let mut records = Vec::new();
+        for transaction in inner
+            .mempool
+            .iter()
+            .filter(|transaction| transaction.sender == address || transaction.recipient == address)
+            .rev()
+        {
+            records.push(TransactionRecord {
+                hash: transaction_hash(transaction)?,
+                transaction: transaction.clone(),
+                status: "pending".to_owned(),
+                block_height: None,
+                confirmations: 0,
+            });
+            if records.len() >= limit {
+                return Ok(records);
+            }
+        }
+        let mut archive = File::open(self.data_dir.join("blocks.jsonl"))
+            .context("opening block archive for address history")?;
+        for (index, offset) in inner.block_offsets.iter().enumerate().rev() {
+            let block = read_archived_block(&mut archive, *offset)?;
+            let height = inner.checkpoint.height + index as u64 + 1;
+            for transaction in block.transactions.iter().rev().filter(|transaction| {
+                transaction.sender == address || transaction.recipient == address
+            }) {
+                records.push(TransactionRecord {
+                    hash: transaction_hash(transaction)?,
+                    transaction: transaction.clone(),
+                    status: "confirmed".to_owned(),
+                    block_height: Some(height),
+                    confirmations: inner.snapshot.height - height + 1,
+                });
+                if records.len() >= limit {
+                    return Ok(records);
+                }
+            }
+        }
+        Ok(records)
     }
 
     pub fn export_sync_page(
@@ -1369,6 +1492,29 @@ fn append_archive_block(path: &Path, block: &Block) -> Result<u64> {
     Ok(offset)
 }
 
+fn read_stored_block(path: &Path, inner: &Inner, height: u64) -> Result<Option<Block>> {
+    if height <= inner.checkpoint.height || height > inner.snapshot.height {
+        return Ok(None);
+    }
+    let index = usize::try_from(height - inner.checkpoint.height - 1)
+        .context("block height exceeds platform range")?;
+    let offset = inner
+        .block_offsets
+        .get(index)
+        .ok_or_else(|| anyhow!("stored block index does not cover the requested height"))?;
+    let mut archive = File::open(path).context("opening block archive for height lookup")?;
+    read_archived_block(&mut archive, *offset).map(Some)
+}
+
+fn read_archived_block(archive: &mut File, offset: u64) -> Result<Block> {
+    archive.seek(SeekFrom::Start(offset))?;
+    let mut line = Vec::new();
+    if BufReader::new(archive).read_until(b'\n', &mut line)? == 0 {
+        return Err(anyhow!("block archive ended before the requested offset"));
+    }
+    serde_json::from_slice(&line).context("decoding block from archive")
+}
+
 fn write_fast_sync_archive(path: &Path, blocks: &[Block]) -> Result<(Vec<u64>, VecDeque<Block>)> {
     let mut file = File::create(path).context("creating fast-sync block archive")?;
     let mut offsets = Vec::with_capacity(blocks.len());
@@ -1585,6 +1731,10 @@ pub fn block_hash(header: &BlockHeader) -> Result<String> {
     let mut bytes = b"ORION-BLOCK-V3\0".to_vec();
     bytes.extend(serde_json::to_vec(header)?);
     Ok(hex::encode(blake3::hash(&bytes).as_bytes()))
+}
+
+pub fn transaction_hash(transaction: &Transaction) -> Result<String> {
+    transaction.id()
 }
 
 fn work_for(difficulty: u16) -> Result<u128> {

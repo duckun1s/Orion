@@ -1,3 +1,4 @@
+use crate::storage::{restrict_file_permissions, restrict_path_permissions};
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
@@ -114,11 +115,7 @@ pub fn create_encrypted_wallet(
 ) -> Result<Wallet> {
     ensure_wallet_password(password, insecure_empty_pass)?;
     fs::create_dir_all(directory).context("creating wallet directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
+    restrict_path_permissions(directory, 0o700, "wallet directory");
     let wallet = new_wallet();
     let path = directory.join(format!("{}.json", wallet.address));
     save_encrypted_wallet(&path, &wallet, password)?;
@@ -154,11 +151,7 @@ fn save_encrypted_wallet(path: &Path, wallet: &Wallet, password: &str) -> Result
         .create_new(true)
         .open(&temp)
         .context("creating encrypted wallet temporary file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
+    restrict_file_permissions(&file, 0o600, "wallet file");
     let write_result = (|| {
         file.write_all(&serde_json::to_vec_pretty(&encrypted)?)?;
         file.sync_all()?;

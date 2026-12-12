@@ -17,6 +17,12 @@ const createOrionSDK = (configuration = {}) => {
   return {
     createWallet: () => request("/wallet/new", { method: "POST" }),
     getBalance: (address) => request(`/balance/${encodeURIComponent(address)}`),
+    getLatestBlock: () => request("/block/latest"),
+    getBlockByHeight: (height) => request(`/block/${encodeURIComponent(height)}`),
+    getBlockByHash: (hash) => request(`/block/hash/${encodeURIComponent(hash)}`),
+    getTransaction: (hash) => request(`/tx/${encodeURIComponent(hash)}`),
+    getAddressTransactions: (address, limit = 100) =>
+      request(`/address/${encodeURIComponent(address)}/txs?limit=${encodeURIComponent(limit)}`),
     sendTransaction: (data) => request("/transaction/send", {
       method: "POST", body: JSON.stringify(data),
     }),

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -37,6 +37,19 @@ struct Header {
     nonce: u64,
 }
 
+#[derive(Deserialize, Serialize)]
+struct TestTransaction {
+    version: u8,
+    chain_id: String,
+    public_key: String,
+    sender: String,
+    recipient: String,
+    amount: u64,
+    nonce: u64,
+    memo: String,
+    signature: String,
+}
+
 #[derive(Deserialize)]
 struct Work {
     job_id: String,
@@ -53,10 +66,9 @@ struct TestNode {
 impl TestNode {
     fn start(root: &Path, name: &str, peer: Option<&str>) -> Self {
         let data_dir = root.join(format!("{name}-data"));
-        let wallet_path = root.join(format!("{name}-wallet.json"));
         let log_path = root.join(format!("{name}.log"));
         fs::create_dir_all(&data_dir).unwrap();
-        let api = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), free_port());
+        let api = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
         let log = File::create(&log_path).unwrap();
         let stdout = log.try_clone().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_orion-node"));
@@ -65,12 +77,10 @@ impl TestNode {
             .arg("--threads")
             .arg("0")
             .arg("--manual-peers-only")
-            .arg("--api-address")
-            .arg(api.to_string())
+            .arg("--api-port")
+            .arg("0")
             .arg("--data-dir")
             .arg(&data_dir)
-            .arg("--wallet-path")
-            .arg(&wallet_path)
             .env("ORION_WALLET_PASS", "integration-test-only")
             .env("ORION_TEST_INITIAL_BITS", "1")
             .stdout(Stdio::from(stdout))
@@ -96,7 +106,20 @@ impl TestNode {
     fn wait_ready(&mut self) {
         wait_until(Duration::from_secs(20), "node API startup", || {
             self.child.try_wait().unwrap().is_none()
-                && TcpStream::connect_timeout(&self.api, Duration::from_millis(100)).is_ok()
+                && self
+                    .log_contents()
+                    .contains("Orion API listening on http://127.0.0.1:")
+        });
+        self.api = self
+            .log_contents()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Orion API listening on http://")
+                    .and_then(|address| address.parse().ok())
+            })
+            .expect("node should log its selected loopback port");
+        wait_until(Duration::from_secs(10), "node API listener", || {
+            TcpStream::connect_timeout(&self.api, Duration::from_millis(100)).is_ok()
         });
         assert!(
             self.log_contents().contains("Iroh NodeID:"),
@@ -114,6 +137,15 @@ impl TestNode {
             .to_owned()
     }
 
+    fn wallet_address(&self) -> String {
+        self.log_contents()
+            .lines()
+            .find_map(|line| line.strip_prefix("Wallet: "))
+            .expect("wallet address should be present in startup log")
+            .trim()
+            .to_owned()
+    }
+
     fn log_contents(&self) -> String {
         fs::read_to_string(&self.log_path).unwrap_or_default()
     }
@@ -123,10 +155,14 @@ impl TestNode {
     }
 
     fn mine_one_block(&self) {
+        self.mine_one_block_for(MINER);
+    }
+
+    fn mine_one_block_for(&self, miner_address: &str) -> serde_json::Value {
         let work: Work = serde_json::from_value(http_json(
             self.api,
             "GET",
-            &format!("/work?miner_address={MINER}"),
+            &format!("/work?miner_address={miner_address}"),
             None,
             Some(&self.api_token),
         ))
@@ -135,7 +171,7 @@ impl TestNode {
         let (nonce, _) = mine_header(&mut header);
         let body = serde_json::json!({
             "job_id": work.job_id,
-            "miner_address": MINER,
+            "miner_address": miner_address,
             "nonce": nonce,
             "timestamp": header.timestamp,
         });
@@ -147,6 +183,7 @@ impl TestNode {
             Some(&self.api_token),
         );
         assert_eq!(response["header"]["height"].as_u64(), Some(header.height));
+        response
     }
 
     fn stop(&mut self) {
@@ -161,14 +198,6 @@ impl Drop for TestNode {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn http_json(
@@ -579,6 +608,80 @@ fn sensitive_api_routes_require_a_token_and_new_wallet_returns_only_address() {
 }
 
 #[test]
+fn explorer_routes_return_blocks_and_pending_then_confirmed_transactions() {
+    let workspace = TempWorkspace(temp_workspace());
+    let node = TestNode::start(&workspace, "explorer", None);
+    assert!(workspace.join("explorer-data/wallet.json").is_file());
+    assert!(workspace.join("explorer-data/api.token").is_file());
+    let wallet_address = node.wallet_address();
+
+    let first_block = node.mine_one_block_for(&wallet_address);
+    assert_eq!(first_block["header"]["height"].as_u64(), Some(1));
+    let latest = http_json(node.api, "GET", "/block/latest", None, None);
+    assert_eq!(latest["hash"], first_block["hash"]);
+    assert_eq!(
+        http_json(node.api, "GET", "/block/1", None, None)["hash"],
+        first_block["hash"]
+    );
+    assert_eq!(
+        http_json(
+            node.api,
+            "GET",
+            &format!("/block/hash/{}", first_block["hash"].as_str().unwrap()),
+            None,
+            None,
+        )["header"]["height"],
+        1
+    );
+
+    let recipient = format!("orn1{}", "0".repeat(64));
+    let request = serde_json::json!({
+        "recipient": recipient,
+        "amount_orn": "0.1",
+        "memo": "exchange"
+    });
+    let transaction: TestTransaction = serde_json::from_value(http_json(
+        node.api,
+        "POST",
+        "/transaction/send",
+        Some(request.to_string().as_bytes()),
+        Some(&node.api_token),
+    ))
+    .unwrap();
+    let tx_hash = hex::encode(blake3::hash(&serde_json::to_vec(&transaction).unwrap()).as_bytes());
+    let pending = http_json(node.api, "GET", &format!("/tx/{tx_hash}"), None, None);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["confirmations"], 0);
+    assert_eq!(
+        http_json(
+            node.api,
+            "GET",
+            &format!("/address/{wallet_address}/txs"),
+            None,
+            None,
+        )[0]["hash"],
+        tx_hash
+    );
+
+    let second_block = node.mine_one_block_for(&wallet_address);
+    assert_eq!(second_block["header"]["height"].as_u64(), Some(2));
+    let confirmed = http_json(node.api, "GET", &format!("/tx/{tx_hash}"), None, None);
+    assert_eq!(confirmed["status"], "confirmed");
+    assert_eq!(confirmed["block_height"], 2);
+    assert_eq!(confirmed["confirmations"], 1);
+    let history = http_json(
+        node.api,
+        "GET",
+        &format!("/address/{wallet_address}/txs"),
+        None,
+        None,
+    );
+    assert_eq!(history[0]["hash"], tx_hash);
+    assert_eq!(history[0]["status"], "confirmed");
+    assert_eq!(history[0]["confirmations"], 1);
+}
+
+#[test]
 fn noninteractive_wallet_startup_rejects_an_empty_password_by_default() {
     let workspace = TempWorkspace(temp_workspace());
     let result = Command::new(env!("CARGO_BIN_EXE_orion-node"))
@@ -587,14 +690,29 @@ fn noninteractive_wallet_startup_rejects_an_empty_password_by_default() {
         .arg("0")
         .arg("--data-dir")
         .arg(workspace.join("password-data"))
-        .arg("--wallet-path")
-        .arg(workspace.join("password-wallet.json"))
         .env_remove("ORION_WALLET_PASS")
         .output()
         .unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("--insecure-empty-pass"));
-    assert!(!workspace.join("password-wallet.json").exists());
+    assert!(!workspace.join("password-data/wallet.json").exists());
+}
+
+#[test]
+fn privileged_api_ports_are_rejected_without_starting_the_node() {
+    let workspace = TempWorkspace(temp_workspace());
+    let data_dir = workspace.join("privileged-port-data");
+    let result = Command::new(env!("CARGO_BIN_EXE_orion-node"))
+        .arg("--api-port")
+        .arg("80")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .env("ORION_WALLET_PASS", "integration-test-only")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--api-port"));
+    assert!(!data_dir.exists());
 }
 
 #[tokio::test]

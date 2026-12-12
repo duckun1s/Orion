@@ -2,6 +2,7 @@ use crate::{
     blockchain::{self, Block, Blockchain, Transaction},
     crypto::{self, Wallet},
     network::Network,
+    storage::restrict_file_permissions,
 };
 use axum::{
     extract::{Path, Query, Request, State},
@@ -56,6 +57,11 @@ pub struct WorkQuery {
 }
 
 #[derive(Deserialize)]
+pub struct HistoryQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
 pub struct SubmitWorkRequest {
     pub job_id: String,
     pub miner_address: String,
@@ -100,11 +106,7 @@ pub fn create_api_token(data_dir: &FsPath) -> anyhow::Result<String> {
         .write(true)
         .create_new(true)
         .open(&temporary_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
+    restrict_file_permissions(&file, 0o600, "API token");
     let write_result = (|| {
         file.write_all(token.as_bytes())?;
         file.sync_all()?;
@@ -131,6 +133,11 @@ pub async fn serve(state: AppState, address: SocketAddr) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/wallet/new", post(create_wallet))
         .route("/balance/{address}", get(balance))
+        .route("/block/latest", get(latest_block))
+        .route("/block/hash/{hash}", get(block_by_hash))
+        .route("/block/{height}", get(block_by_height))
+        .route("/tx/{hash}", get(transaction_by_hash))
+        .route("/address/{address}/txs", get(address_transactions))
         .route("/transaction/send", post(send_transaction))
         .route("/status", get(status))
         .route("/peers", get(peers))
@@ -145,7 +152,8 @@ pub async fn serve(state: AppState, address: SocketAddr) -> anyhow::Result<()> {
         ))
         .layer(TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(address).await?;
-    println!("Orion API listening on http://{address}");
+    println!("Orion API listening on http://{}", listener.local_addr()?);
+    std::io::stdout().flush()?;
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -157,7 +165,10 @@ async fn require_bearer_token(
 ) -> Response {
     let public_read = request.method() == Method::GET
         && (matches!(request.uri().path(), "/status" | "/peers" | "/feed")
-            || request.uri().path().starts_with("/balance/"));
+            || request.uri().path().starts_with("/balance/")
+            || request.uri().path().starts_with("/block/")
+            || request.uri().path().starts_with("/tx/")
+            || request.uri().path().starts_with("/address/"));
     let authorized = request
         .headers()
         .get(AUTHORIZATION)
@@ -263,6 +274,72 @@ async fn feed(State(state): State<AppState>) -> Json<Vec<Transaction>> {
     Json(state.chain.feed(100))
 }
 
+async fn latest_block(State(state): State<AppState>) -> Result<Json<Block>, ApiError> {
+    state
+        .chain
+        .latest_block()
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("no complete block is available".into()))
+}
+
+async fn block_by_height(
+    State(state): State<AppState>,
+    Path(height): Path<u64>,
+) -> Result<Json<Block>, ApiError> {
+    state
+        .chain
+        .block_by_height(height)
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("block is outside the retained history".into()))
+}
+
+async fn block_by_hash(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<Block>, ApiError> {
+    validate_hash(&hash)?;
+    state
+        .chain
+        .block_by_hash(&hash)
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("block hash was not found".into()))
+}
+
+async fn transaction_by_hash(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<blockchain::TransactionRecord>, ApiError> {
+    validate_hash(&hash)?;
+    state
+        .chain
+        .transaction_by_hash(&hash)
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("transaction hash was not found".into()))
+}
+
+async fn address_transactions(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<Vec<blockchain::TransactionRecord>>, ApiError> {
+    state
+        .chain
+        .address_transactions(&address, query.limit.unwrap_or(100))
+        .map(Json)
+        .map_err(|error| ApiError::bad_request(error.to_string()))
+}
+
+fn validate_hash(hash: &str) -> Result<(), ApiError> {
+    if hash.len() != 64 || hex::decode(hash).is_err() {
+        return Err(ApiError::bad_request("invalid hash".into()));
+    }
+    Ok(())
+}
+
 async fn work(
     State(state): State<AppState>,
     Query(query): Query<WorkQuery>,
@@ -322,6 +399,13 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: error.to_string(),
+        }
+    }
+
+    fn not_found(message: String) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message,
         }
     }
 }

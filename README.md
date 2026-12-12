@@ -46,22 +46,29 @@ cargo build --release
 ./target/release/orion-node --threads 1
 ```
 
-Le nœud crée `wallet.json` chiffré à côté de l’exécutable, affiche l’adresse,
-utilise `orion-data/` pour la chaîne, élague les blocs par défaut et démarre le
-minage. Pour conserver volontairement toute l’histoire, lancez-le avec
+Le nœud place le wallet chiffré, `api.token` et les données de chaîne sous
+`orion-data/` par défaut (chemin relatif au répertoire courant), élague les
+blocs par défaut et démarre le minage. `--data-dir <PATH>` déplace toutes ces
+données vers un répertoire choisi par l’utilisateur. Pour conserver
+volontairement toute l’histoire, lancez-le avec
 `--archive`. Au premier lancement, définissez `ORION_WALLET_PASS` ou saisissez
 un mot de passe non vide à l’invite. En mode non interactif, la variable
 d’environnement est obligatoire. Le mot de passe est exigé à chaque lancement;
 il dérive une clé via Argon2id puis BLAKE3 pour chiffrer le wallet avec
 AES-256-GCM. `--insecure-empty-pass` autorise explicitement un mot de passe vide
 et n’est prévu que pour les tests automatisés; ne l’utilisez pas pour un wallet
-contenant des fonds. L’API est strictement limitée à `127.0.0.1:8080`. Un jeton
-Bearer aléatoire est renouvelé au démarrage et écrit dans
-`orion-data/api.token` avec les permissions du fichier restreintes (0600 sous
-Unix). `--no-mine` désactive le minage;
-`--threads N` définit le nombre de workers. Le NodeID iroh est stable et sa clé
-est conservée dans `orion-data/node-secret.key`. `--wallet-path` permet de
-choisir un fichier wallet distinct pour chaque instance.
+contenant des fonds. L’API écoute uniquement sur `127.0.0.1`; `--api-port`
+choisit son port, avec `8080` par défaut et `0` pour laisser le système en
+choisir un libre (le port choisi est affiché au démarrage). Les ports non nuls
+inférieurs à 1024 sont refusés pour éviter les ports privilégiés. Un jeton
+Bearer aléatoire est renouvelé au démarrage et écrit dans `<data-dir>/api.token`
+avec les permissions restreintes lorsque le système de fichiers les prend en
+charge. Sous Windows, les fichiers héritent des ACL du répertoire choisi;
+vérifiez les ACL de ce répertoire si le support ne permet pas de permissions
+privées. `--no-mine` désactive le minage; `--threads N` définit le nombre de
+workers. Le NodeID iroh est stable et sa clé est conservée dans
+`<data-dir>/node-secret.key`. Pour utiliser plusieurs instances en mode
+portable, donnez à chacune un `--data-dir` différent et `--api-port 0`.
 
 Pour rejoindre un réseau existant, passez au moins un NodeID affiché par un
 nœud déjà connecté. Les NodeID connus sont conservés dans
@@ -125,18 +132,25 @@ L’exécutable est `target/x86_64-pc-windows-gnu/release/orion-node.exe`.
 ## API locale
 
 - Lecture publique : `GET /status`, `GET /balance/:address`, `GET /peers`,
-  `GET /feed`.
+  `GET /feed`, les routes `/block/*`, `GET /tx/:hash` et
+  `GET /address/:address/txs`.
 - Bearer requis : `POST /wallet/new`, `POST /transaction/send`,
   `GET /work?miner_address=orn1...` et `POST /work/submit`.
 - `POST /wallet/new` chiffre un nouveau wallet dans
-  `orion-data/wallets/<adresse>.json` avec le mot de passe du nœud et renvoie
+  `<data-dir>/wallets/<adresse>.json` avec le mot de passe du nœud et renvoie
   uniquement `{ "address": "orn1..." }`.
 - `POST /transaction/send` signe avec le wallet chargé par ce nœud. JSON :
   `recipient`, `amount_orn` (chaîne décimale, 6 chiffres max), `memo`.
 - `POST /work/submit` — JSON : `job_id`, `miner_address`, `nonce`, `timestamp`.
+- `GET /block/latest`, `GET /block/:height` et `GET /block/hash/:hash`
+  exposent les blocs complets encore conservés (fenêtre locale ou archive).
+- `GET /tx/:hash` retourne une transaction avec `status` (`pending` ou
+  `confirmed`), `block_height` et `confirmations`.
+- `GET /address/:address/txs?limit=100` retourne l’historique récent, borné à
+  1 000 entrées au maximum.
 
 Toutes les routes sensibles exigent `Authorization: Bearer <token>`. Le jeton
-se lit localement dans `orion-data/api.token`; il n’est pas écrit dans les logs.
+se lit localement dans `<data-dir>/api.token`; il n’est pas écrit dans les logs.
 Il change à chaque démarrage. L’API refuse les connexions qui ne sont pas
 loopback; ne partagez pas le jeton et protégez l’accès à votre compte système.
 
@@ -171,7 +185,9 @@ On peut aussi fournir `baseUrl` pour une autre adresse loopback. Le SDK appelle
 l’API locale : `createWallet()` (résultat `{ address }` uniquement),
 `getBalance(address)`,
 `sendTransaction(data)`, `getStatus()`, `getLivePeers()`, `getLiveFeed()`,
-`getWork(minerAddress)` et `submitWork(data)`. Il ne signe pas localement :
+`getWork(minerAddress)`, `submitWork(data)`, `getLatestBlock()`,
+`getBlockByHeight(height)`, `getBlockByHash(hash)`, `getTransaction(hash)` et
+`getAddressTransactions(address)`. Il ne signe pas localement :
 `sendTransaction` transmet `recipient`, `amount_orn` et `memo`; le nœud utilise
 son wallet local déverrouillé.
 
