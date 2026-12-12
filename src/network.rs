@@ -117,6 +117,7 @@ impl Message {
 const GOSSIP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 const PEER_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const PEER_RATE_LIMIT: usize = 40;
+const PEER_TRANSACTION_RATE_LIMIT: usize = 256;
 const HEARTBEAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 const HEARTBEAT_RATE_LIMIT: usize = 2;
 const PEER_BAN_DURATION: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -129,6 +130,7 @@ const DISCOVERY_RATE_LIMIT: usize = 20;
 #[derive(Default)]
 struct PeerRecord {
     messages: VecDeque<Instant>,
+    transactions: VecDeque<Instant>,
     heartbeats: VecDeque<Instant>,
     score: u8,
     score_updated: Option<Instant>,
@@ -179,6 +181,24 @@ impl PeerProtection {
         true
     }
 
+    fn admit_transaction(&mut self, peer: &str, now: Instant) -> bool {
+        self.expire_records(now);
+        let over_limit = {
+            let record = self.peers.entry(peer.to_owned()).or_default();
+            if record.banned_until.is_some_and(|until| until > now) {
+                return false;
+            }
+            retain_recent(&mut record.transactions, now, PEER_RATE_WINDOW);
+            record.transactions.push_back(now);
+            record.transactions.len() > PEER_TRANSACTION_RATE_LIMIT
+        };
+        if over_limit {
+            self.penalize(peer, 2, now);
+            return false;
+        }
+        true
+    }
+
     fn penalize(&mut self, peer: &str, points: u8, now: Instant) {
         self.expire_records(now);
         let record = self.peers.entry(peer.to_owned()).or_default();
@@ -206,10 +226,12 @@ impl PeerProtection {
     fn expire_records(&mut self, now: Instant) {
         self.peers.retain(|_, record| {
             retain_recent(&mut record.messages, now, PEER_RATE_WINDOW);
+            retain_recent(&mut record.transactions, now, PEER_RATE_WINDOW);
             retain_recent(&mut record.heartbeats, now, HEARTBEAT_WINDOW);
             record.banned_until.is_some_and(|until| until > now)
                 || record.score > 0
                 || !record.messages.is_empty()
+                || !record.transactions.is_empty()
                 || !record.heartbeats.is_empty()
         });
         if self.peers.len() >= MAX_TRACKED_PEERS {
@@ -362,6 +384,13 @@ impl Network {
             .lock()
             .await
             .admit(peer_id, Instant::now())
+    }
+
+    async fn admit_transaction(&self, peer_id: &str) -> bool {
+        self.peer_protection
+            .lock()
+            .await
+            .admit_transaction(peer_id, Instant::now())
     }
 
     async fn admit_heartbeat(&self, peer_id: &str) -> bool {
@@ -1534,7 +1563,16 @@ pub async fn start(
                 }
                 Ok(Event::Received(gossip_message)) => {
                     let sender_id = gossip_message.delivered_from.to_string();
-                    if !receiver_network.admit_gossip(&sender_id).await {
+                    // Non-canonical or malformed frames stay on the stricter general quota.
+                    let transaction_message = gossip_message
+                        .content
+                        .starts_with(br#"{"type":"Transaction""#);
+                    let admitted = if transaction_message {
+                        receiver_network.admit_transaction(&sender_id).await
+                    } else {
+                        receiver_network.admit_gossip(&sender_id).await
+                    };
+                    if !admitted {
                         continue;
                     }
                     let message = match serde_json::from_slice::<Message>(&gossip_message.content) {
@@ -1745,6 +1783,45 @@ mod tests {
     }
 
     #[test]
+    fn transaction_batch_quota_allows_two_hundred_then_bans_a_flood() {
+        let now = Instant::now();
+        let mut protection = PeerProtection::default();
+        let peer = "transaction-batch-peer";
+        for offset in 0..200 {
+            assert!(
+                protection.admit_transaction(peer, now + std::time::Duration::from_millis(offset))
+            );
+        }
+        let rejected = (0..1_000)
+            .filter(|_| {
+                !protection.admit_transaction(peer, now + std::time::Duration::from_secs(1))
+            })
+            .count();
+        assert!(rejected > 0);
+        assert!(protection.is_banned(peer, now + std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn signed_transaction_gossip_uses_its_bounded_batch_quota() {
+        let message = Message::Transaction {
+            transaction: Transaction {
+                version: 2,
+                chain_id: CHAIN_ID.to_owned(),
+                public_key: String::new(),
+                sender: String::new(),
+                recipient: String::new(),
+                amount: 1,
+                nonce: 0,
+                memo: String::new(),
+                signature: String::new(),
+            },
+            timestamp: unix_now(),
+        };
+        let encoded = serde_json::to_vec(&message).unwrap();
+        assert!(encoded.starts_with(br#"{"type":"Transaction""#));
+    }
+
+    #[test]
     fn invalid_peer_is_banned_and_heartbeat_frequency_is_limited() {
         let now = Instant::now();
         let mut protection = PeerProtection::default();
@@ -1774,12 +1851,44 @@ mod tests {
                 now + std::time::Duration::from_millis(offset as u64)
             ));
         }
-        assert!(!limiter.admit(address, now + std::time::Duration::from_secs(1)));
-        assert!(!limiter.admit(address, now + std::time::Duration::from_secs(2)));
+        let rejected = (0..10_000)
+            .filter(|_| !limiter.admit(address, now + std::time::Duration::from_secs(1)))
+            .count();
+        assert_eq!(rejected, 10_000);
         assert!(limiter.admit(
             address,
             now + PEER_BAN_DURATION + std::time::Duration::from_secs(1)
         ));
+    }
+
+    #[test]
+    fn discovery_parser_rejects_bounded_random_datagrams_without_panicking() {
+        let now = unix_now();
+        for sample in 0u64..2_048 {
+            let length = (sample as usize * 97) % MAX_DISCOVERY_PACKET_BYTES;
+            let mut payload = Vec::with_capacity(length);
+            let mut block = 0u64;
+            while payload.len() < length {
+                let mut input = sample.to_le_bytes().to_vec();
+                input.extend_from_slice(&block.to_le_bytes());
+                payload.extend_from_slice(blake3::hash(&input).as_bytes());
+                block += 1;
+            }
+            payload.truncate(length);
+            if let Ok(packet) = serde_json::from_slice::<DiscoveryPacket>(&payload) {
+                let _ = verify_discovery_packet(&packet, CHAIN_ID, now);
+            }
+        }
+    }
+
+    #[test]
+    fn gossip_flood_is_rate_limited_and_banned() {
+        let now = Instant::now();
+        let peer = "flooding-local-peer";
+        let mut protection = PeerProtection::default();
+        let rejected = (0..10_000).filter(|_| !protection.admit(peer, now)).count();
+        assert!(rejected > 0);
+        assert!(protection.is_banned(peer, now));
     }
 
     #[test]

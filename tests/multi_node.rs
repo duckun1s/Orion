@@ -108,13 +108,13 @@ impl TestNode {
             self.child.try_wait().unwrap().is_none()
                 && self
                     .log_contents()
-                    .contains("Orion API listening on http://127.0.0.1:")
+                    .contains("API locale : http://127.0.0.1:")
         });
         self.api = self
             .log_contents()
             .lines()
             .find_map(|line| {
-                line.strip_prefix("Orion API listening on http://")
+                line.strip_prefix("API locale : http://")
                     .and_then(|address| address.parse().ok())
             })
             .expect("node should log its selected loopback port");
@@ -122,7 +122,7 @@ impl TestNode {
             TcpStream::connect_timeout(&self.api, Duration::from_millis(100)).is_ok()
         });
         assert!(
-            self.log_contents().contains("Iroh NodeID:"),
+            self.log_contents().contains("Identifiant de connexion :"),
             "node did not report its identity: {}",
             self.log_contents()
         );
@@ -131,7 +131,7 @@ impl TestNode {
     fn node_id(&self) -> String {
         self.log_contents()
             .lines()
-            .find_map(|line| line.strip_prefix("Iroh NodeID: "))
+            .find_map(|line| line.strip_prefix("Identifiant de connexion : "))
             .expect("node identity should be present in startup log")
             .trim()
             .to_owned()
@@ -140,7 +140,7 @@ impl TestNode {
     fn wallet_address(&self) -> String {
         self.log_contents()
             .lines()
-            .find_map(|line| line.strip_prefix("Wallet: "))
+            .find_map(|line| line.strip_prefix("Adresse Orion : "))
             .expect("wallet address should be present in startup log")
             .trim()
             .to_owned()

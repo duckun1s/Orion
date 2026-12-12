@@ -17,38 +17,51 @@ use std::{
     },
     time::Duration,
 };
+use storage::restrict_path_permissions;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "orion-node",
     version,
-    about = "Orion experimental cryptocurrency node"
+    about = "Démarre un nœud Orion",
+    long_about = "Crée ou déverrouille le portefeuille, rejoint le réseau automatiquement et lance le minage. L'API reste accessible uniquement depuis cet ordinateur.",
+    after_help = "Lancement normal : ./orion-linux ou .\\orion.exe\nDonnées locales : ./orion-data\nAide sur une option : --help"
 )]
 struct Args {
-    #[arg(long)]
+    #[arg(long, help = "Désactive le minage")]
     no_mine: bool,
-    #[arg(long, default_value_t = default_threads())]
-    threads: usize,
-    #[arg(long = "peer")]
-    peers: Vec<String>,
     #[arg(
         long,
-        help = "Only connect to explicitly supplied or previously trusted peers"
+        default_value_t = default_threads(),
+        help = "Nombre de threads utilisés pour miner"
     )]
+    threads: usize,
+    #[arg(long = "peer", help = "Identifiant d'un pair initial (répétable)")]
+    peers: Vec<String>,
+    #[arg(long, help = "Limite les connexions aux pairs connus")]
     manual_peers_only: bool,
-    #[arg(long, help = "Disable local mDNS peer discovery")]
+    #[arg(long, help = "Désactive la découverte sur le réseau local")]
     no_mdns: bool,
-    #[arg(long, help = "Disable global Mainline DHT peer discovery")]
+    #[arg(long, help = "Désactive la découverte Internet")]
     no_dht: bool,
-    #[arg(long, default_value_t = 8080)]
+    #[arg(
+        long,
+        default_value_t = 8080,
+        help = "Port de l'API locale (0 = automatique)"
+    )]
     api_port: u16,
-    #[arg(long, default_value = "orion-data")]
+    #[arg(
+        long,
+        default_value = "orion-data",
+        help = "Répertoire des données locales"
+    )]
     data_dir: PathBuf,
-    #[arg(long, help = "Retain the complete block history from genesis")]
+    #[arg(long, help = "Conserve tous les blocs")]
     archive: bool,
     #[arg(
         long,
-        help = "Allow an empty wallet password (unsafe; for automated tests only)"
+        help = "Autorise un mot de passe vide (tests uniquement, dangereux)",
+        help_heading = "Tests uniquement"
     )]
     insecure_empty_pass: bool,
 }
@@ -61,12 +74,14 @@ fn default_threads() -> usize {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if args.api_port != 0 && args.api_port < 1024 {
-        anyhow::bail!("--api-port must be 0 or at least 1024");
+        anyhow::bail!("--api-port doit être 0 ou supérieur ou égal à 1024");
     }
+    std::fs::create_dir_all(&args.data_dir).context("création du répertoire de données")?;
+    restrict_path_permissions(&args.data_dir, 0o700, "data directory");
     let wallet_path = args.data_dir.join("wallet.json");
     let (wallet, wallet_password) =
         crypto::load_or_create_wallet(&wallet_path, args.insecure_empty_pass)?;
-    println!("Wallet: {}", wallet.address);
+    println!("Adresse Orion : {}", wallet.address);
 
     let chain = Arc::new(open_blockchain(&args.data_dir, args.archive)?);
     let api_token = api::create_api_token(&args.data_dir)?;
@@ -79,7 +94,15 @@ async fn main() -> Result<()> {
         args.no_dht,
     )
     .await?;
-    println!("Iroh NodeID: {}", net.node_id);
+    println!("Identifiant de connexion : {}", net.node_id);
+    println!(
+        "Solde : {} ORN",
+        blockchain::format_amount(chain.balance(&wallet.address).balance)
+    );
+    println!(
+        "Réseau : recherche automatique en cours ({} connexion(s))",
+        net.active_count()
+    );
     let do_mine = !args.no_mine && args.threads > 0;
     let miner = MinerStatus {
         running: Arc::new(AtomicBool::new(do_mine)),
@@ -93,11 +116,17 @@ async fn main() -> Result<()> {
             args.threads,
             miner.clone(),
         );
-        println!("Mining with {} worker threads", args.threads);
+        println!("Minage : actif ({} threads)", args.threads);
     } else {
-        println!("Mining disabled");
+        println!("Minage : désactivé");
     }
 
+    start_console_status(
+        chain.clone(),
+        net.clone(),
+        wallet.address.clone(),
+        miner.clone(),
+    );
     let state = AppState {
         chain,
         network: net.clone(),
@@ -119,6 +148,35 @@ async fn main() -> Result<()> {
     api.abort();
     outcome?;
     Ok(())
+}
+
+fn start_console_status(
+    chain: Arc<Blockchain>,
+    network: network::Network,
+    wallet_address: String,
+    miner: MinerStatus,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let snapshot = chain.snapshot();
+            let mining = if miner.running.load(Ordering::Relaxed) {
+                format!(
+                    "actif ({:.2} MH/s)",
+                    miner.hashes_per_second.load(Ordering::Relaxed) as f64 / 1_000_000.0
+                )
+            } else {
+                "désactivé".to_owned()
+            };
+            println!(
+                "État : bloc {}, solde {} ORN, {} connexion(s), minage {}",
+                snapshot.height,
+                blockchain::format_amount(chain.balance(&wallet_address).balance),
+                network.active_count(),
+                mining
+            );
+        }
+    });
 }
 
 fn open_blockchain(data_dir: &std::path::Path, archive: bool) -> Result<Blockchain> {
@@ -207,10 +265,6 @@ fn start_mining(
             let current = total_hashes.load(Ordering::Relaxed);
             hashrate.store(current.saturating_sub(previous), Ordering::Relaxed);
             previous = current;
-            println!(
-                "Hashrate: {:.2} MH/s",
-                hashrate.load(Ordering::Relaxed) as f64 / 1_000_000.0
-            );
             if !running.load(Ordering::Relaxed) {
                 break;
             }

@@ -74,14 +74,15 @@ pub fn load_or_create_wallet(path: &Path, insecure_empty_pass: bool) -> Result<(
         Ok(password) => password,
         Err(std::env::VarError::NotPresent) if insecure_empty_pass => String::new(),
         Err(std::env::VarError::NotPresent) if std::io::stdin().is_terminal() => {
-            rpassword::prompt_password("Wallet password: ").context("reading wallet password")?
+            rpassword::prompt_password("Mot de passe du portefeuille : ")
+                .context("lecture du mot de passe du portefeuille")?
         }
         Err(std::env::VarError::NotPresent) => {
             return Err(anyhow!(
-                "set ORION_WALLET_PASS or run in a terminal; --insecure-empty-pass is unsafe"
+                "définissez ORION_WALLET_PASS ou lancez Orion dans un terminal; --insecure-empty-pass est dangereux"
             ));
         }
-        Err(error) => return Err(error).context("reading ORION_WALLET_PASS"),
+        Err(error) => return Err(error).context("lecture de ORION_WALLET_PASS"),
     };
     ensure_wallet_password(&password, insecure_empty_pass)?;
     if path.exists() {
@@ -102,7 +103,7 @@ pub fn load_or_create_wallet(path: &Path, insecure_empty_pass: bool) -> Result<(
 fn ensure_wallet_password(password: &str, insecure_empty_pass: bool) -> Result<()> {
     if password.is_empty() && !insecure_empty_pass {
         return Err(anyhow!(
-            "wallet password must not be empty; set ORION_WALLET_PASS or use a non-empty terminal password"
+            "le mot de passe du portefeuille ne peut pas être vide; définissez ORION_WALLET_PASS ou saisissez un mot de passe"
         ));
     }
     Ok(())
@@ -211,9 +212,26 @@ mod tests {
     #[test]
     fn signatures_are_verified_and_bound_to_the_message() {
         let wallet = new_wallet();
-        let signature = sign(&wallet.secret_key, b"orion").unwrap();
-        verify(&wallet.public_key, b"orion", &signature).unwrap();
-        assert!(verify(&wallet.public_key, b"not orion", &signature).is_err());
+        let message = b"orion";
+        let signature = sign(&wallet.secret_key, message).unwrap();
+        verify(&wallet.public_key, message, &signature).unwrap();
+
+        let mut changed_message = message.to_vec();
+        changed_message[0] ^= 1;
+        assert!(verify(&wallet.public_key, &changed_message, &signature).is_err());
+
+        let mut changed_public_key = STANDARD.decode(&wallet.public_key).unwrap();
+        changed_public_key[0] ^= 1;
+        assert!(verify(&STANDARD.encode(changed_public_key), message, &signature).is_err());
+
+        let mut changed_signature = STANDARD.decode(&signature).unwrap();
+        changed_signature[0] ^= 1;
+        assert!(verify(
+            &wallet.public_key,
+            message,
+            &STANDARD.encode(changed_signature)
+        )
+        .is_err());
     }
 
     #[test]

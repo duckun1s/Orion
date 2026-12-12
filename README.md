@@ -39,12 +39,18 @@ Prérequis : Rust stable récent et un compilateur C (PQClean compile du code
 natif).
 
 ```sh
-cargo test
+cargo test -- --nocapture
 cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 node --test tests/orion-sdk.test.js
 cargo build --release
-./target/release/orion-node --threads 1
 ```
+
+Pour démarrer le binaire portable, lancez `./orion-linux` sous Linux ou
+`.\orion.exe` dans PowerShell. Le premier lancement demande un mot de passe non
+vide pour créer le wallet; les lancements suivants le demandent pour le
+déverrouiller. La sortie indique l’adresse, le solde, l’état du minage et les
+connexions, puis résume périodiquement l’activité.
 
 Le nœud place le wallet chiffré, `api.token` et les données de chaîne sous
 `orion-data/` par défaut (chemin relatif au répertoire courant), élague les
@@ -105,8 +111,8 @@ Mainline ou `peers.json`; un NodeID sans adresse ne suffit pas à traverser un
 NAT.
 
 Le binaire Windows précompilé est `orion.exe`; lancez-le dans PowerShell avec
-`.\orion.exe --threads 1`. Le binaire Linux précompilé est `orion-linux`;
-utilisez `./orion-linux --threads 1`.
+`.\orion.exe`. Le binaire Linux précompilé est `orion-linux`; utilisez
+`./orion-linux`.
 
 ### Windows et compilation croisée depuis Linux
 
@@ -201,7 +207,8 @@ Mainline et le hole punching peuvent échouer selon le réseau et la disponibili
 des pairs publics d’amorçage; mDNS ne couvre que le LAN. `peers.json` et le
 gossip ne garantissent ni disponibilité ni convergence. Une compilation ou des
 tests réussis ne certifient pas la sécurité du consensus ni l’aptitude à
-recevoir des fonds réels. Consultez [LEGAL.md](LEGAL.md) et
+recevoir des fonds réels. Consultez le [rapport d’audit local](AUDIT_REPORT.md),
+[LEGAL.md](LEGAL.md) et
 [la conception et les critères de lancement](docs/production-architecture.md).
 
 Les limites de débit et bannissements sont volatils et conservés uniquement en

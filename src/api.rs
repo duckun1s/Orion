@@ -152,7 +152,7 @@ pub async fn serve(state: AppState, address: SocketAddr) -> anyhow::Result<()> {
         ))
         .layer(TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(address).await?;
-    println!("Orion API listening on http://{}", listener.local_addr()?);
+    println!("API locale : http://{}", listener.local_addr()?);
     std::io::stdout().flush()?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -230,20 +230,11 @@ async fn send_transaction(
     State(state): State<AppState>,
     Json(request): Json<SendRequest>,
 ) -> Result<Json<Transaction>, ApiError> {
-    let account = state.chain.balance(&state.wallet.address);
     let amount = blockchain::parse_amount(&request.amount_orn)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let tx = blockchain::make_transaction(
-        &state.wallet,
-        request.recipient,
-        amount,
-        account.nonce,
-        request.memo,
-    )
-    .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    state
+    let tx = state
         .chain
-        .add_transaction(tx.clone())
+        .create_and_add_transaction(&state.wallet, request.recipient, amount, request.memo)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     state
         .network

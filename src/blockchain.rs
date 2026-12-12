@@ -15,6 +15,7 @@ pub const CHAIN_ID: &str = "ORION-EXPERIMENTAL-V3";
 pub const REWARD: u64 = 1_000_000;
 pub const MAX_MEMO_BYTES: usize = 1_024;
 const MAX_TXS: usize = 128;
+const MAX_MEMPOOL_TXS: usize = 1_024;
 const WINDOW: usize = 50;
 const PRUNE_WINDOW: usize = 100;
 const INITIAL_BITS: u16 = 22;
@@ -688,7 +689,7 @@ impl Blockchain {
         let mut mempool = Vec::new();
         for tx in pending {
             if !tx.id().is_ok_and(|id| included.contains(&id))
-                && mempool.len() < MAX_TXS
+                && mempool.len() < MAX_MEMPOOL_TXS
                 && validate_pool_transaction(&candidate, &mempool, &tx).is_ok()
             {
                 mempool.push(tx);
@@ -780,14 +781,14 @@ impl Blockchain {
             let block: Block = serde_json::from_slice(&old_line)
                 .context("decoding old canonical block during reorganization")?;
             for tx in block.transactions {
-                if mempool.len() >= MAX_TXS {
+                if mempool.len() >= MAX_MEMPOOL_TXS {
                     break;
                 }
                 if validate_pool_transaction(&candidate_snapshot, &mempool, &tx).is_ok() {
                     mempool.push(tx);
                 }
             }
-            if mempool.len() >= MAX_TXS {
+            if mempool.len() >= MAX_MEMPOOL_TXS {
                 break;
             }
         }
@@ -821,6 +822,36 @@ impl Blockchain {
         validate_pool_transaction(&inner.snapshot, &inner.mempool, &tx)?;
         inner.mempool.push(tx);
         Ok(())
+    }
+
+    pub fn create_and_add_transaction(
+        &self,
+        wallet: &Wallet,
+        recipient: String,
+        amount: u64,
+        memo: String,
+    ) -> Result<Transaction> {
+        let mut inner = self.inner.lock().expect("chain mutex poisoned");
+        let confirmed_nonce = inner
+            .snapshot
+            .accounts
+            .get(&wallet.address)
+            .map_or(0, |account| account.nonce);
+        let pending_count = u64::try_from(
+            inner
+                .mempool
+                .iter()
+                .filter(|transaction| transaction.sender == wallet.address)
+                .count(),
+        )
+        .context("pending transaction count exceeds nonce range")?;
+        let nonce = confirmed_nonce
+            .checked_add(pending_count)
+            .ok_or_else(|| anyhow!("nonce overflow"))?;
+        let transaction = make_transaction(wallet, recipient, amount, nonce, memo)?;
+        validate_pool_transaction(&inner.snapshot, &inner.mempool, &transaction)?;
+        inner.mempool.push(transaction.clone());
+        Ok(transaction)
     }
 
     pub fn work(&self, miner_address: &str) -> Result<Work> {
@@ -1028,7 +1059,7 @@ impl Blockchain {
         inner.mempool.clear();
         for tx in pending {
             if !tx.id().is_ok_and(|id| included.contains(&id))
-                && inner.mempool.len() < MAX_TXS
+                && inner.mempool.len() < MAX_MEMPOOL_TXS
                 && validate_pool_transaction(&candidate, &inner.mempool, &tx).is_ok()
             {
                 inner.mempool.push(tx);
@@ -1694,7 +1725,7 @@ fn validate_pool_transaction(
     {
         return Err(anyhow!("transaction is already in the pool"));
     }
-    if mempool.len() >= MAX_TXS {
+    if mempool.len() >= MAX_MEMPOOL_TXS {
         return Err(anyhow!("transaction pool is full"));
     }
     let pending_for_sender: Vec<_> = mempool
@@ -1969,6 +2000,44 @@ mod tests {
         let reused_nonce =
             make_transaction(&sender, recipient.address.clone(), 1_000, 0, String::new()).unwrap();
         assert!(chain.add_transaction(reused_nonce).is_err());
+        drop(chain);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_burst_of_signed_double_spends_with_the_same_nonce() {
+        let directory = std::env::temp_dir().join(format!(
+            "orion-double-spend-test-{}-{}",
+            std::process::id(),
+            now().unwrap()
+        ));
+        let chain = Blockchain::open_with_initial_bits(&directory, 1).unwrap();
+        let sender = crypto::new_wallet();
+        let recipient = format!("orn1{}", "1".repeat(64));
+        chain.inner.lock().unwrap().snapshot.accounts.insert(
+            sender.address.clone(),
+            Account {
+                balance: 1_000_000,
+                nonce: 0,
+            },
+        );
+        chain
+            .add_transaction(make_transaction(&sender, recipient, 1_000, 0, String::new()).unwrap())
+            .unwrap();
+
+        for index in 1..=100 {
+            let competing_recipient = format!("orn1{index:064x}");
+            let competing = make_transaction(
+                &sender,
+                competing_recipient,
+                1_000,
+                0,
+                format!("competing-{index}"),
+            )
+            .unwrap();
+            assert!(chain.add_transaction(competing).is_err());
+        }
+        assert_eq!(chain.inner.lock().unwrap().mempool.len(), 1);
         drop(chain);
         fs::remove_dir_all(directory).unwrap();
     }
