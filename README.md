@@ -68,6 +68,12 @@ inconnus :
 ./target/release/orion-node --peer <NODE_ID>
 ```
 
+La découverte peut aussi être contrôlée indépendamment avec `--no-mdns` et
+`--no-dht`; les deux options peuvent être combinées. Les annonces, recherches
+DHT et handshakes UDP sont limités en fréquence. Les messages gossip et
+heartbeats expirent après 120 secondes; les pairs qui dépassent les limites ou
+transmettent des données invalides sont temporairement bannis.
+
 Le transport Iroh reste direct uniquement : les relais et services DNS tiers
 d’Iroh sont désactivés. `--peer` requiert une adresse résolue via mDNS, la DHT
 Mainline ou `peers.json`; un NodeID sans adresse ne suffit pas à traverser un
@@ -155,3 +161,8 @@ d’authentification et `/wallet/new` renvoie une nouvelle clé privée. Une
 compilation réussie ne certifie pas la sécurité du consensus ni l’aptitude à
 recevoir des fonds. Voir
 [la conception et les critères de lancement](docs/production-architecture.md).
+
+Les limites de débit et bannissements sont volatils et conservés uniquement en
+mémoire. `peers.json` conserve uniquement des NodeID Iroh valides, jamais
+d’adresse IP ni de nom d’hôte; les erreurs réseau standard n’impriment pas les
+adresses des pairs.

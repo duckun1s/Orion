@@ -35,6 +35,10 @@ struct Args {
         help = "Only connect to explicitly supplied or previously trusted peers"
     )]
     manual_peers_only: bool,
+    #[arg(long, help = "Disable local mDNS peer discovery")]
+    no_mdns: bool,
+    #[arg(long, help = "Disable global Mainline DHT peer discovery")]
+    no_dht: bool,
     #[arg(long, default_value_t = default_api_address())]
     api_address: SocketAddr,
     #[arg(long, default_value = "orion-data")]
@@ -69,6 +73,8 @@ async fn main() -> Result<()> {
         &args.data_dir,
         &args.peers,
         args.manual_peers_only,
+        args.no_mdns,
+        args.no_dht,
     )
     .await?;
     println!("Iroh NodeID: {}", net.node_id);
@@ -128,8 +134,8 @@ fn start_mining(
             while running.load(Ordering::Relaxed) {
                 let work = match chain.work(&miner_address) {
                     Ok(work) => work,
-                    Err(error) => {
-                        eprintln!("Mining work error: {error:#}");
+                    Err(_) => {
+                        eprintln!("Mining work unavailable");
                         std::thread::sleep(Duration::from_millis(50));
                         continue;
                     }
@@ -145,8 +151,8 @@ fn start_mining(
                     nonce = nonce.wrapping_add(threads as u64);
                     let hash = match block_hash(&header) {
                         Ok(hash) => hash,
-                        Err(error) => {
-                            eprintln!("Block hashing error: {error:#}");
+                        Err(_) => {
+                            eprintln!("Block hashing failed");
                             break;
                         }
                     };
@@ -162,12 +168,12 @@ fn start_mining(
                         Ok(block) => {
                             let publish = network.clone();
                             tokio::spawn(async move {
-                                if let Err(error) = publish.publish_block(block).await {
-                                    eprintln!("Block broadcast failed: {error:#}");
+                                if publish.publish_block(block).await.is_err() {
+                                    eprintln!("Block broadcast failed");
                                 }
                             });
                         }
-                        Err(error) => eprintln!("Found work was stale or invalid: {error:#}"),
+                        Err(_) => eprintln!("Found work was stale or invalid"),
                     }
                 }
             }

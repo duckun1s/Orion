@@ -13,7 +13,7 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, VecDeque},
     fs,
     io::Write,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -49,9 +49,240 @@ enum Message {
         timestamp: u64,
         peers: Vec<String>,
     },
-    Transaction(Transaction),
-    Block(Block),
-    Branch(Vec<Block>),
+    Transaction {
+        transaction: Transaction,
+        timestamp: u64,
+    },
+    Block {
+        block: Block,
+        timestamp: u64,
+    },
+    Branch {
+        blocks: Vec<Block>,
+        timestamp: u64,
+    },
+}
+
+fn error_is_invalid_peer_data(error: &str) -> bool {
+    [
+        "invalid block state root",
+        "invalid transaction root or proof of work",
+        "invalid proof-of-work difficulty",
+        "invalid cumulative work",
+        "invalid synchronized block",
+        "invalid transaction nonce",
+        "invalid ML-DSA-65 signature",
+        "invalid transaction version",
+        "invalid Orion address",
+        "invalid chain sync page",
+        "invalid synchronization page",
+        "peer chain changed during synchronization",
+        "peer archive does not match",
+        "does not match",
+        "non-contiguous",
+        "exceeds maximum",
+        "block timestamp is too far in the future",
+        "block timestamp precedes its parent",
+        "insufficient balance",
+        "nonce overflow",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
+impl Message {
+    fn timestamp(&self) -> u64 {
+        match self {
+            Self::Heartbeat { timestamp, .. }
+            | Self::Transaction { timestamp, .. }
+            | Self::Block { timestamp, .. }
+            | Self::Branch { timestamp, .. } => *timestamp,
+        }
+    }
+
+    fn is_heartbeat(&self) -> bool {
+        matches!(self, Self::Heartbeat { .. })
+    }
+}
+
+const GOSSIP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
+const PEER_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const PEER_RATE_LIMIT: usize = 40;
+const HEARTBEAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const HEARTBEAT_RATE_LIMIT: usize = 2;
+const PEER_BAN_DURATION: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const MAX_TRACKED_PEERS: usize = 4096;
+const MAX_PERSISTED_PEERS: usize = 256;
+const MAX_ADVERTISED_PEERS: usize = 128;
+const DISCOVERY_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const DISCOVERY_RATE_LIMIT: usize = 20;
+
+#[derive(Default)]
+struct PeerRecord {
+    messages: VecDeque<Instant>,
+    heartbeats: VecDeque<Instant>,
+    score: u8,
+    score_updated: Option<Instant>,
+    banned_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct PeerProtection {
+    peers: HashMap<String, PeerRecord>,
+}
+
+impl PeerProtection {
+    fn admit(&mut self, peer: &str, now: Instant) -> bool {
+        self.expire_records(now);
+        let over_limit = {
+            let record = self.peers.entry(peer.to_owned()).or_default();
+            if record.banned_until.is_some_and(|until| until > now) {
+                return false;
+            }
+            record.banned_until = None;
+            retain_recent(&mut record.messages, now, PEER_RATE_WINDOW);
+            retain_recent(&mut record.heartbeats, now, HEARTBEAT_WINDOW);
+            record.messages.push_back(now);
+            record.messages.len() > PEER_RATE_LIMIT
+        };
+        if over_limit {
+            self.penalize(peer, 2, now);
+            return false;
+        }
+        true
+    }
+
+    fn admit_heartbeat(&mut self, peer: &str, now: Instant) -> bool {
+        self.expire_records(now);
+        let over_limit = {
+            let record = self.peers.entry(peer.to_owned()).or_default();
+            if record.banned_until.is_some_and(|until| until > now) {
+                return false;
+            }
+            retain_recent(&mut record.heartbeats, now, HEARTBEAT_WINDOW);
+            record.heartbeats.push_back(now);
+            record.heartbeats.len() > HEARTBEAT_RATE_LIMIT
+        };
+        if over_limit {
+            self.penalize(peer, 2, now);
+            return false;
+        }
+        true
+    }
+
+    fn penalize(&mut self, peer: &str, points: u8, now: Instant) {
+        self.expire_records(now);
+        let record = self.peers.entry(peer.to_owned()).or_default();
+        if let Some(updated) = record.score_updated {
+            let decay = now.duration_since(updated).as_secs() / 60;
+            record.score = record
+                .score
+                .saturating_sub(decay.min(u64::from(u8::MAX)) as u8);
+        }
+        record.score = record.score.saturating_add(points);
+        record.score_updated = Some(now);
+        if record.score >= 3 {
+            record.banned_until = Some(now + PEER_BAN_DURATION);
+        }
+    }
+
+    fn is_banned(&mut self, peer: &str, now: Instant) -> bool {
+        self.expire_records(now);
+        self.peers
+            .get(peer)
+            .and_then(|record| record.banned_until)
+            .is_some_and(|until| until > now)
+    }
+
+    fn expire_records(&mut self, now: Instant) {
+        self.peers.retain(|_, record| {
+            retain_recent(&mut record.messages, now, PEER_RATE_WINDOW);
+            retain_recent(&mut record.heartbeats, now, HEARTBEAT_WINDOW);
+            record.banned_until.is_some_and(|until| until > now)
+                || record.score > 0
+                || !record.messages.is_empty()
+                || !record.heartbeats.is_empty()
+        });
+        if self.peers.len() >= MAX_TRACKED_PEERS {
+            if let Some(key) = self.peers.keys().next().cloned() {
+                self.peers.remove(&key);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AddressRecord {
+    attempts: VecDeque<Instant>,
+    banned_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct AddressRateLimiter {
+    addresses: HashMap<IpAddr, AddressRecord>,
+}
+
+impl AddressRateLimiter {
+    fn admit(&mut self, address: IpAddr, now: Instant) -> bool {
+        self.addresses.retain(|_, record| {
+            retain_recent(&mut record.attempts, now, DISCOVERY_RATE_WINDOW);
+            record.banned_until.is_some_and(|until| until > now) || !record.attempts.is_empty()
+        });
+        let allowed = {
+            let record = self.addresses.entry(address).or_default();
+            if record.banned_until.is_some_and(|until| until > now) {
+                false
+            } else {
+                record.banned_until = None;
+                if record.attempts.len() >= DISCOVERY_RATE_LIMIT {
+                    record.banned_until = Some(now + PEER_BAN_DURATION);
+                    false
+                } else {
+                    record.attempts.push_back(now);
+                    true
+                }
+            }
+        };
+        if self.addresses.len() > MAX_TRACKED_PEERS {
+            if let Some(key) = self
+                .addresses
+                .keys()
+                .next()
+                .copied()
+                .filter(|key| *key != address)
+            {
+                self.addresses.remove(&key);
+            }
+        }
+        allowed
+    }
+}
+
+fn retain_recent(attempts: &mut VecDeque<Instant>, now: Instant, window: std::time::Duration) {
+    while attempts
+        .front()
+        .is_some_and(|attempt| now.duration_since(*attempt) >= window)
+    {
+        attempts.pop_front();
+    }
+}
+
+fn timestamp_is_fresh(timestamp: u64, now: u64) -> bool {
+    let max_age = GOSSIP_MAX_AGE.as_secs();
+    timestamp <= now.saturating_add(max_age) && now.saturating_sub(timestamp) <= max_age
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn unix_timestamp() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .context("system clock predates Unix epoch")
 }
 
 #[derive(Clone)]
@@ -65,9 +296,10 @@ pub struct Network {
     data_dir: PathBuf,
     sync_lock: Arc<Mutex<()>>,
     router: Router,
-    mdns: ServiceDaemon,
-    mdns_service_name: String,
+    mdns: Option<ServiceDaemon>,
+    mdns_service_name: Option<String>,
     discovery_shutdown: watch::Sender<bool>,
+    peer_protection: Arc<Mutex<PeerProtection>>,
 }
 
 impl Network {
@@ -80,11 +312,19 @@ impl Network {
     }
 
     pub async fn publish_transaction(&self, tx: Transaction) -> Result<()> {
-        self.publish(Message::Transaction(tx)).await
+        self.publish(Message::Transaction {
+            transaction: tx,
+            timestamp: unix_timestamp()?,
+        })
+        .await
     }
 
     pub async fn publish_block(&self, block: Block) -> Result<()> {
-        self.publish(Message::Block(block)).await
+        self.publish(Message::Block {
+            block,
+            timestamp: unix_timestamp()?,
+        })
+        .await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -93,17 +333,61 @@ impl Network {
             .shutdown()
             .await
             .context("shutting down Iroh router")?;
-        self.mdns
-            .unregister(&self.mdns_service_name)
-            .context("unregistering local mDNS service")?;
-        self.mdns.shutdown().context("stopping mDNS discovery")?;
+        if let (Some(mdns), Some(service_name)) = (&self.mdns, &self.mdns_service_name) {
+            mdns.unregister(service_name)
+                .context("unregistering local mDNS service")?;
+            mdns.shutdown().context("stopping mDNS discovery")?;
+        }
         Ok(())
     }
 
+    async fn record_invalid_peer(&self, peer_id: &str) {
+        self.peer_protection
+            .lock()
+            .await
+            .penalize(peer_id, 3, Instant::now());
+    }
+
+    async fn admit_gossip(&self, peer_id: &str) -> bool {
+        self.peer_protection
+            .lock()
+            .await
+            .admit(peer_id, Instant::now())
+    }
+
+    async fn admit_heartbeat(&self, peer_id: &str) -> bool {
+        self.peer_protection
+            .lock()
+            .await
+            .admit_heartbeat(peer_id, Instant::now())
+    }
+
     async fn sync_peer(&self, peer_id: &str) -> Result<bool> {
+        let result = self.sync_peer_inner(peer_id).await;
+        if result.is_err() {
+            if result
+                .as_ref()
+                .is_err_and(|error| error_is_invalid_peer_data(&format!("{error:#}")))
+            {
+                self.record_invalid_peer(peer_id).await;
+            }
+            eprintln!("Peer chain synchronization failed");
+        }
+        result
+    }
+
+    async fn sync_peer_inner(&self, peer_id: &str) -> Result<bool> {
         let Ok(_guard) = self.sync_lock.clone().try_lock_owned() else {
             return Ok(false);
         };
+        if self
+            .peer_protection
+            .lock()
+            .await
+            .is_banned(peer_id, Instant::now())
+        {
+            return Ok(false);
+        }
         let peer_id = EndpointId::from_str(peer_id).context("invalid peer NodeID")?;
         if peer_id.to_string() == self.node_id {
             return Ok(false);
@@ -274,9 +558,9 @@ impl ProtocolHandler for SyncProtocol {
             .map_err(AcceptError::from_err)?;
         let result = self.serve(connection).await;
         drop(permit);
-        result.map_err(|error| {
-            eprintln!("Rejected chain sync request: {error:#}");
-            AcceptError::from_err(std::io::Error::other(error.to_string()))
+        result.map_err(|_| {
+            eprintln!("Rejected chain sync request");
+            AcceptError::from_err(std::io::Error::other("invalid chain sync request"))
         })
     }
 }
@@ -333,7 +617,7 @@ fn start_mdns_discovery(
     receiver: mdns_sd::Receiver<ServiceEvent>,
     address_lookup: MemoryLookup,
     local_node_id: String,
-    discovered_peers: tokio::sync::mpsc::UnboundedSender<EndpointId>,
+    discovered_peers: tokio::sync::mpsc::Sender<EndpointId>,
 ) {
     std::thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
@@ -373,7 +657,7 @@ fn start_mdns_discovery(
                 continue;
             }
             address_lookup.add_endpoint_info(EndpointAddr::from_parts(peer_id, addresses));
-            let _ = discovered_peers.send(peer_id);
+            let _ = discovered_peers.try_send(peer_id);
         }
     });
 }
@@ -513,7 +797,7 @@ async fn start_mainline_discovery(
     chain_id: String,
     endpoint_port: u16,
     address_lookup: MemoryLookup,
-    discovered_peers: tokio::sync::mpsc::UnboundedSender<EndpointId>,
+    discovered_peers: tokio::sync::mpsc::Sender<EndpointId>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let socket = Arc::new(
@@ -533,9 +817,11 @@ async fn start_mainline_discovery(
         [u8; 16],
         PendingDiscovery,
     >::new()));
+    let address_limiter = Arc::new(Mutex::new(AddressRateLimiter::default()));
 
     let listener_socket = socket.clone();
     let listener_pending = pending.clone();
+    let listener_limiter = address_limiter.clone();
     let listener_shutdown = shutdown.clone();
     let listener_secret = secret.clone();
     let listener_node_id = node_id.clone();
@@ -553,11 +839,14 @@ async fn start_mainline_discovery(
                 received = listener_socket.recv_from(&mut buffer) => {
                     let (length, source) = match received {
                         Ok(result) => result,
-                        Err(error) => {
-                            eprintln!("Mainline discovery receive failed: {error}");
+                        Err(_) => {
+                            eprintln!("Mainline discovery receive failed");
                             continue;
                         }
                     };
+                    if !listener_limiter.lock().await.admit(source.ip(), Instant::now()) {
+                        continue;
+                    }
                     if length == buffer.len() {
                         continue;
                     }
@@ -608,13 +897,14 @@ async fn start_mainline_discovery(
                                 Some(packet.node_id),
                             ) {
                                 Ok(challenge) => challenge,
-                                Err(error) => {
-                                    eprintln!("Failed to sign Mainline discovery challenge: {error:#}");
+                                Err(_) => {
+                                    eprintln!("Failed to sign Mainline discovery challenge");
                                     continue;
                                 }
                             };
                             if let Err(error) = listener_socket.send_to(&challenge, source).await {
-                                eprintln!("Failed to send Mainline discovery challenge: {error}");
+                                let _ = error;
+                                eprintln!("Failed to send Mainline discovery challenge");
                             }
                         }
                         (DiscoveryKind::Challenge, Some(recipient))
@@ -644,19 +934,18 @@ async fn start_mainline_discovery(
                                 Some(packet.node_id),
                             ) {
                                 Ok(confirmation) => confirmation,
-                                Err(error) => {
-                                    eprintln!("Failed to sign Mainline discovery confirmation: {error:#}");
+                                Err(_) => {
+                                    eprintln!("Failed to sign Mainline discovery confirmation");
                                     continue;
                                 }
                             };
                             if let Err(error) =
                                 listener_socket.send_to(&confirmation, source).await
                             {
-                                eprintln!(
-                                    "Failed to send Mainline discovery confirmation: {error}"
-                                );
+                                let _ = error;
+                                eprintln!("Failed to send Mainline discovery confirmation");
                             }
-                            let _ = discovered_peers.send(peer_id);
+                            let _ = discovered_peers.try_send(peer_id);
                         }
                         (DiscoveryKind::Confirm, Some(recipient))
                             if recipient == listener_node_id =>
@@ -684,7 +973,7 @@ async fn start_mainline_discovery(
                                     packet.endpoint_port,
                                 ))],
                             ));
-                            let _ = discovered_peers.send(peer_id);
+                            let _ = discovered_peers.try_send(peer_id);
                         }
                         _ => {}
                     }
@@ -708,7 +997,8 @@ async fn start_mainline_discovery(
                     next_announce = match announce_dht.announce_peer(infohash, Some(discovery_port)).await {
                         Ok(_) => std::time::Duration::from_secs(15 * 60),
                         Err(error) => {
-                            eprintln!("Mainline peer announcement failed: {error}");
+                            let _ = error;
+                            eprintln!("Mainline peer announcement failed");
                             std::time::Duration::from_secs(60)
                         }
                     };
@@ -719,6 +1009,7 @@ async fn start_mainline_discovery(
 
     let lookup_socket = socket;
     let lookup_pending = pending;
+    let mut last_probes = HashMap::<SocketAddrV4, Instant>::new();
     let mut lookup_shutdown = shutdown;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(45));
@@ -744,14 +1035,27 @@ async fn start_mainline_discovery(
                             if peer.port() == discovery_port {
                                 continue;
                             }
+                            let now = Instant::now();
+                            last_probes.retain(|_, last_probe| {
+                                now.duration_since(*last_probe)
+                                    < std::time::Duration::from_secs(10 * 60)
+                            });
+                            if last_probes.get(&peer).is_some_and(|last_probe| {
+                                now.duration_since(*last_probe)
+                                    < std::time::Duration::from_secs(5 * 60)
+                            }) {
+                                continue;
+                            }
+                            if last_probes.len() >= MAX_PENDING_DISCOVERIES {
+                                continue;
+                            }
                             let mut nonce = [0u8; 16];
-                            if let Err(error) = getrandom::fill(&mut nonce) {
-                                eprintln!("Could not generate discovery nonce: {error}");
+                            if getrandom::fill(&mut nonce).is_err() {
+                                eprintln!("Could not generate discovery nonce");
                                 continue;
                             }
                             {
                                 let mut pending = lookup_pending.lock().await;
-                                let now = Instant::now();
                                 pending.retain(|_, entry| {
                                     now.duration_since(entry.created())
                                         < std::time::Duration::from_secs(30)
@@ -778,13 +1082,17 @@ async fn start_mainline_discovery(
                                 Ok(probe) => probe,
                                 Err(error) => {
                                     lookup_pending.lock().await.remove(&nonce);
-                                    eprintln!("Could not sign Mainline discovery probe: {error:#}");
+                                    let _ = error;
+                                    eprintln!("Could not sign Mainline discovery probe");
                                     continue;
                                 }
                             };
                             if let Err(error) = lookup_socket.send_to(&probe, peer).await {
                                 lookup_pending.lock().await.remove(&nonce);
-                                eprintln!("Could not send Mainline discovery probe: {error}");
+                                let _ = error;
+                                eprintln!("Could not send Mainline discovery probe");
+                            } else {
+                                last_probes.insert(peer, now);
                             }
                         }
                     }
@@ -796,11 +1104,27 @@ async fn start_mainline_discovery(
 }
 
 fn persist_peers(path: &Path, peers: &BTreeSet<String>) -> Result<()> {
+    let peers: BTreeSet<_> = peers
+        .iter()
+        .filter(|peer| EndpointId::from_str(peer).is_ok())
+        .take(MAX_PERSISTED_PEERS)
+        .cloned()
+        .collect();
     let temp_path = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(peers)?;
+    let bytes = serde_json::to_vec_pretty(&peers)?;
     fs::write(&temp_path, bytes).context("writing temporary peers list")?;
     fs::rename(&temp_path, path).context("replacing peers.json")?;
     Ok(())
+}
+
+fn bound_peer_set(peers: &mut BTreeSet<String>) {
+    let bounded: BTreeSet<_> = peers
+        .iter()
+        .filter(|peer| EndpointId::from_str(peer).is_ok())
+        .take(MAX_PERSISTED_PEERS)
+        .cloned()
+        .collect();
+    *peers = bounded;
 }
 
 pub async fn start(
@@ -808,6 +1132,8 @@ pub async fn start(
     data_dir: &Path,
     bootstrap: &[String],
     manual_peers_only: bool,
+    no_mdns: bool,
+    no_dht: bool,
 ) -> Result<Network> {
     let node_key_path = data_dir.join("node-secret.key");
     let node_key = if node_key_path.exists() {
@@ -851,39 +1177,52 @@ pub async fn start(
         .filter(|(_, port)| *port == endpoint_port)
         .map(|(ip, _)| ip)
         .collect();
-    let mdns = ServiceDaemon::new().context("starting local mDNS discovery")?;
-    let instance_name = node_id.chars().take(32).collect::<String>();
-    let hostname = format!("orion-{instance_name}.local.");
-    let service_info = ServiceInfo::new(
-        MDNS_SERVICE_TYPE,
-        &instance_name,
-        &hostname,
-        local_addresses.as_slice(),
-        endpoint_port,
-        &[("node-id", node_id.as_str())][..],
-    )
-    .context("creating local mDNS service")?;
-    let mdns_service_name = service_info.get_fullname().to_owned();
-    mdns.register(service_info)
-        .context("registering local mDNS service")?;
-    let mdns_receiver = mdns
-        .browse(MDNS_SERVICE_TYPE)
-        .context("browsing for local Orion peers")?;
-    let (discovered_tx, mut discovered_rx) = tokio::sync::mpsc::unbounded_channel();
-    start_mdns_discovery(
-        mdns_receiver,
-        address_lookup.clone(),
-        node_id.clone(),
-        discovered_tx.clone(),
-    );
+    let (discovered_tx, mut discovered_rx) = tokio::sync::mpsc::channel(256);
+    let (mdns, mdns_service_name) = if no_mdns {
+        (None, None)
+    } else {
+        let mdns = ServiceDaemon::new().context("starting local mDNS discovery")?;
+        let instance_name = node_id.chars().take(32).collect::<String>();
+        let hostname = format!("orion-{instance_name}.local.");
+        let service_info = ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            &instance_name,
+            &hostname,
+            local_addresses.as_slice(),
+            endpoint_port,
+            &[("node-id", node_id.as_str())][..],
+        )
+        .context("creating local mDNS service")?;
+        let mdns_service_name = service_info.get_fullname().to_owned();
+        mdns.register(service_info)
+            .context("registering local mDNS service")?;
+        let mdns_receiver = mdns
+            .browse(MDNS_SERVICE_TYPE)
+            .context("browsing for local Orion peers")?;
+        start_mdns_discovery(
+            mdns_receiver,
+            address_lookup.clone(),
+            node_id.clone(),
+            discovered_tx.clone(),
+        );
+        (Some(mdns), Some(mdns_service_name))
+    };
     let known_path = data_dir.join("peers.json");
     let mut peers: BTreeSet<String> = if known_path.exists() {
-        serde_json::from_slice(&fs::read(&known_path).context("reading peers.json")?)
-            .context("invalid peers.json")?
+        serde_json::from_slice::<BTreeSet<String>>(
+            &fs::read(&known_path).context("reading peers.json")?,
+        )
+        .context("invalid peers.json")?
+        .into_iter()
+        .filter(|peer| EndpointId::from_str(peer).is_ok())
+        .take(MAX_PERSISTED_PEERS)
+        .collect()
     } else {
         BTreeSet::new()
     };
     peers.extend(bootstrap.iter().cloned());
+    bound_peer_set(&mut peers);
+    persist_peers(&known_path, &peers)?;
     let bootstrap_ids = peers
         .iter()
         .map(|peer| EndpointId::from_str(peer).context("invalid --peer NodeID"))
@@ -891,13 +1230,15 @@ pub async fn start(
         .collect::<Result<Vec<_>>>()?;
     for peer in bootstrap {
         let peer_id = EndpointId::from_str(peer).context("invalid --peer NodeID")?;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while address_lookup.get_endpoint_info(peer_id).is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .with_context(|| format!("peer {peer} was not found on the local network via mDNS"))?;
+        if !no_mdns && manual_peers_only {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while address_lookup.get_endpoint_info(peer_id).is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("peer {peer} was not found via local discovery"))?;
+        }
     }
 
     let gossip = Gossip::builder()
@@ -930,12 +1271,13 @@ pub async fn start(
         data_dir: data_dir.to_path_buf(),
         sync_lock: Arc::new(Mutex::new(())),
         router: router.clone(),
-        mdns: mdns.clone(),
+        mdns,
         mdns_service_name,
         discovery_shutdown: discovery_shutdown.clone(),
+        peer_protection: Arc::new(Mutex::new(PeerProtection::default())),
     };
 
-    if !manual_peers_only {
+    if !manual_peers_only && !no_dht {
         if let Err(error) = start_mainline_discovery(
             discovery_key,
             node_id.clone(),
@@ -947,7 +1289,8 @@ pub async fn start(
         )
         .await
         {
-            eprintln!("Global Mainline discovery unavailable: {error:#}");
+            let _ = error;
+            eprintln!("Global Mainline discovery unavailable");
         }
     }
 
@@ -959,10 +1302,12 @@ pub async fn start(
             let was_known = known.contains(&peer_name);
             if !manual_peers_only {
                 known.insert(peer_name.clone());
+                bound_peer_set(&mut known);
                 if let Err(error) =
                     persist_peers(&discovered_network.data_dir.join("peers.json"), &known)
                 {
-                    eprintln!("Failed to save peers.json: {error:#}");
+                    let _ = error;
+                    eprintln!("Failed to save peers.json");
                 }
             }
             drop(known);
@@ -976,10 +1321,12 @@ pub async fn start(
                 .join_peers(vec![peer_id])
                 .await
             {
-                eprintln!("Failed to join discovered gossip peer: {error:#}");
+                let _ = error;
+                eprintln!("Failed to join discovered gossip peer");
             }
             if let Err(error) = discovered_network.sync_peer(&peer_name).await {
-                eprintln!("Discovered peer synchronization failed: {error:#}");
+                let _ = error;
+                eprintln!("Discovered peer synchronization failed");
             }
         }
     });
@@ -997,11 +1344,20 @@ pub async fn start(
                     neighbors.insert(id.to_string());
                     receiver_active.store(neighbors.len(), Ordering::Relaxed);
                     let peer_id = id.to_string();
-                    receiver_peers.lock().await.insert(peer_id.clone());
+                    {
+                        let mut known = receiver_peers.lock().await;
+                        known.insert(peer_id.clone());
+                        bound_peer_set(&mut known);
+                        if let Err(error) = persist_peers(&persist_path, &known) {
+                            let _ = error;
+                            eprintln!("Failed to save peers.json");
+                        }
+                    }
                     let synchronizer = receiver_network.clone();
                     tokio::spawn(async move {
                         if let Err(error) = synchronizer.sync_peer(&peer_id).await {
-                            eprintln!("Neighbor synchronization failed: {error:#}");
+                            let _ = error;
+                            eprintln!("Neighbor synchronization failed");
                         }
                     });
                 }
@@ -1009,57 +1365,81 @@ pub async fn start(
                     neighbors.remove(&id.to_string());
                     receiver_active.store(neighbors.len(), Ordering::Relaxed);
                 }
-                Ok(Event::Received(message)) => {
-                    if let Ok(message) = serde_json::from_slice::<Message>(&message.content) {
-                        match message {
-                            Message::Heartbeat {
-                                node_id,
-                                height: _,
-                                cumulative_work,
-                                timestamp,
-                                peers: advertised,
-                            } => {
-                                let now = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map_or(0, |duration| duration.as_secs());
-                                if timestamp <= now.saturating_add(120)
-                                    && timestamp.saturating_add(300) >= now
-                                    && node_id != receiver_node_id
-                                {
-                                    let mut known = receiver_peers.lock().await;
-                                    known.insert(node_id.clone());
-                                    known.extend(
-                                        advertised.into_iter().filter(|id| id != &receiver_node_id),
-                                    );
-                                    if let Err(error) = persist_peers(&persist_path, &known) {
-                                        eprintln!("Failed to save peers.json: {error:#}");
-                                    }
-                                    drop(known);
-                                    if cumulative_work > receiver_chain.snapshot().cumulative_work {
-                                        let synchronizer = receiver_network.clone();
-                                        let peer = node_id.clone();
-                                        tokio::spawn(async move {
-                                            if let Err(error) = synchronizer.sync_peer(&peer).await
-                                            {
-                                                eprintln!("Peer synchronization failed: {error:#}");
-                                            }
-                                        });
-                                    }
+                Ok(Event::Received(gossip_message)) => {
+                    let sender_id = gossip_message.delivered_from.to_string();
+                    if !receiver_network.admit_gossip(&sender_id).await {
+                        continue;
+                    }
+                    let message = match serde_json::from_slice::<Message>(&gossip_message.content) {
+                        Ok(message) => message,
+                        Err(_) => {
+                            receiver_network.record_invalid_peer(&sender_id).await;
+                            continue;
+                        }
+                    };
+                    if message.is_heartbeat() && !receiver_network.admit_heartbeat(&sender_id).await
+                    {
+                        continue;
+                    }
+                    if !timestamp_is_fresh(message.timestamp(), unix_now()) {
+                        continue;
+                    }
+                    match message {
+                        Message::Heartbeat {
+                            node_id,
+                            height: _,
+                            cumulative_work,
+                            peers: advertised,
+                            ..
+                        } => {
+                            if node_id == sender_id && node_id != receiver_node_id {
+                                let mut known = receiver_peers.lock().await;
+                                known.insert(node_id.clone());
+                                known.extend(
+                                    advertised
+                                        .into_iter()
+                                        .take(MAX_ADVERTISED_PEERS)
+                                        .filter(|id| id != &receiver_node_id)
+                                        .filter(|id| EndpointId::from_str(id).is_ok()),
+                                );
+                                bound_peer_set(&mut known);
+                                if let Err(error) = persist_peers(&persist_path, &known) {
+                                    let _ = error;
+                                    eprintln!("Failed to save peers.json");
+                                }
+                                drop(known);
+                                if cumulative_work > receiver_chain.snapshot().cumulative_work {
+                                    let synchronizer = receiver_network.clone();
+                                    let peer = node_id.clone();
+                                    tokio::spawn(async move {
+                                        if synchronizer.sync_peer(&peer).await.is_err() {
+                                            eprintln!("Peer synchronization failed");
+                                        }
+                                    });
                                 }
                             }
-                            Message::Transaction(tx) => {
-                                if let Err(error) = receiver_chain.add_transaction(tx) {
-                                    eprintln!("Rejected gossip transaction: {error:#}");
+                        }
+                        Message::Transaction { transaction, .. } => {
+                            if let Err(error) = receiver_chain.add_transaction(transaction) {
+                                eprintln!("Rejected gossip transaction");
+                                if error_is_invalid_peer_data(&format!("{error:#}")) {
+                                    receiver_network.record_invalid_peer(&sender_id).await;
                                 }
                             }
-                            Message::Block(block) => {
-                                if let Err(error) = receiver_chain.accept_block(block) {
-                                    eprintln!("Rejected gossip block: {error:#}");
+                        }
+                        Message::Block { block, .. } => {
+                            if let Err(error) = receiver_chain.accept_block(block) {
+                                eprintln!("Rejected gossip block");
+                                if error_is_invalid_peer_data(&format!("{error:#}")) {
+                                    receiver_network.record_invalid_peer(&sender_id).await;
                                 }
                             }
-                            Message::Branch(blocks) => {
-                                if let Err(error) = receiver_chain.accept_branch(blocks) {
-                                    eprintln!("Rejected gossip branch: {error:#}");
+                        }
+                        Message::Branch { blocks, .. } => {
+                            if let Err(error) = receiver_chain.accept_branch(blocks) {
+                                eprintln!("Rejected gossip branch");
+                                if error_is_invalid_peer_data(&format!("{error:#}")) {
+                                    receiver_network.record_invalid_peer(&sender_id).await;
                                 }
                             }
                         }
@@ -1068,7 +1448,7 @@ pub async fn start(
                 Ok(Event::Lagged) => {
                     eprintln!("Gossip receiver lagged; messages may have been missed")
                 }
-                Err(error) => eprintln!("Gossip receiver error: {error:#}"),
+                Err(_) => eprintln!("Gossip receiver error"),
                 _ => {}
             }
         }
@@ -1078,9 +1458,7 @@ pub async fn start(
     tokio::spawn(async move {
         loop {
             let snapshot = chain.snapshot();
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_secs());
+            let timestamp = unix_now();
             let peers = heartbeat_network.known_peers().await;
             if let Err(error) = heartbeat_network
                 .publish(Message::Heartbeat {
@@ -1092,7 +1470,8 @@ pub async fn start(
                 })
                 .await
             {
-                eprintln!("Heartbeat broadcast failed: {error:#}");
+                let _ = error;
+                eprintln!("Heartbeat broadcast failed");
             }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
@@ -1100,8 +1479,8 @@ pub async fn start(
     for peer in network.known_peers().await {
         let synchronizer = network.clone();
         tokio::spawn(async move {
-            if let Err(error) = synchronizer.sync_peer(&peer).await {
-                eprintln!("Initial peer synchronization failed: {error:#}");
+            if synchronizer.sync_peer(&peer).await.is_err() {
+                eprintln!("Initial peer synchronization failed");
             }
         });
     }
@@ -1179,5 +1558,102 @@ mod tests {
             mainline_swarm_id().unwrap(),
             MainlineId::from_bytes(&expected.as_bytes()[..20]).unwrap()
         );
+    }
+
+    #[test]
+    fn peer_message_rate_limit_temporarily_bans_a_flooding_peer() {
+        let now = Instant::now();
+        let mut protection = PeerProtection::default();
+        let peer = "cryptographic-node-id";
+        for offset in 0..PEER_RATE_LIMIT {
+            assert!(protection.admit(peer, now + std::time::Duration::from_millis(offset as u64)));
+        }
+        assert!(!protection.admit(peer, now + std::time::Duration::from_secs(1)));
+        assert!(!protection.admit(peer, now + std::time::Duration::from_secs(1)));
+        assert!(protection.is_banned(peer, now + std::time::Duration::from_secs(2)));
+        assert!(protection.admit(
+            peer,
+            now + PEER_BAN_DURATION + std::time::Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn invalid_peer_is_banned_and_heartbeat_frequency_is_limited() {
+        let now = Instant::now();
+        let mut protection = PeerProtection::default();
+        protection.penalize("malicious-node-id", 3, now);
+        assert!(protection.is_banned("malicious-node-id", now));
+
+        assert!(protection.admit("heartbeat-peer", now));
+        assert!(protection.admit_heartbeat("heartbeat-peer", now));
+        assert!(protection.admit("heartbeat-peer", now + std::time::Duration::from_secs(1)));
+        assert!(
+            protection.admit_heartbeat("heartbeat-peer", now + std::time::Duration::from_secs(1))
+        );
+        assert!(protection.admit("heartbeat-peer", now + std::time::Duration::from_secs(2)));
+        assert!(
+            !protection.admit_heartbeat("heartbeat-peer", now + std::time::Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn discovery_rate_limit_temporarily_bans_an_address() {
+        let now = Instant::now();
+        let mut limiter = AddressRateLimiter::default();
+        let address = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        for offset in 0..DISCOVERY_RATE_LIMIT {
+            assert!(limiter.admit(
+                address,
+                now + std::time::Duration::from_millis(offset as u64)
+            ));
+        }
+        assert!(!limiter.admit(address, now + std::time::Duration::from_secs(1)));
+        assert!(!limiter.admit(address, now + std::time::Duration::from_secs(2)));
+        assert!(limiter.admit(
+            address,
+            now + PEER_BAN_DURATION + std::time::Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn invalid_state_roots_are_malicious_but_stale_blocks_are_not() {
+        assert!(error_is_invalid_peer_data(
+            "invalid synchronized block at 4: invalid block state root"
+        ));
+        assert!(error_is_invalid_peer_data(
+            "invalid transaction root or proof of work"
+        ));
+        assert!(!error_is_invalid_peer_data("invalid previous block hash"));
+        assert!(!error_is_invalid_peer_data("timed out connecting to peer"));
+    }
+
+    #[test]
+    fn gossip_timestamp_window_rejects_stale_and_future_messages() {
+        assert!(timestamp_is_fresh(1_000, 1_000));
+        assert!(timestamp_is_fresh(880, 1_000));
+        assert!(timestamp_is_fresh(1_120, 1_000));
+        assert!(!timestamp_is_fresh(879, 1_000));
+        assert!(!timestamp_is_fresh(1_121, 1_000));
+    }
+
+    #[test]
+    fn peers_file_only_persists_bounded_cryptographic_node_ids() {
+        let directory = std::env::temp_dir().join(format!(
+            "orion-peers-test-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("peers.json");
+        let node_id = SecretKey::generate().public().to_string();
+        let peers = BTreeSet::from([
+            node_id.clone(),
+            "192.0.2.1:1234".to_owned(),
+            "private-hostname.local".to_owned(),
+        ]);
+        persist_peers(&path, &peers).unwrap();
+        let stored: BTreeSet<String> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, BTreeSet::from([node_id]));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

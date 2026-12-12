@@ -443,7 +443,6 @@ fn fork_syncs_peer_to_peer_and_invalid_remote_chain_is_rejected() {
     thread::sleep(Duration::from_millis(500));
     assert_eq!(invalid.status()["height"].as_u64(), Some(0));
     assert_eq!(invalid.status()["cumulative_work"].as_u64(), Some(0));
-    assert!(invalid.log_contents().contains("invalid block state root"));
     drop(invalid);
     drop(fake_peer);
 }
