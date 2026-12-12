@@ -47,19 +47,30 @@ choisir un fichier wallet distinct pour chaque instance.
 Pour rejoindre un réseau existant, passez au moins un NodeID affiché par un
 nœud déjà connecté. Les NodeID connus sont conservés dans
 `orion-data/peers.json`. La découverte mDNS sur le réseau local résout les
-NodeID en adresses directes et, par défaut, permet aux nœuds de se joindre sans
-annuaire externe. `--manual-peers-only` limite les connexions aux pairs
-explicitement fournis ou déjà approuvés :
+NodeID en adresses directes. Par défaut, le nœud annonce aussi son port de
+découverte sur la DHT publique Mainline avec un identifiant dérivé du hash
+Genesis. Les adresses trouvées sont vérifiées par un échange UDP signé avec la
+clé d’identité Iroh; le NodeID et le port Iroh sont ajoutés au lookup local
+avant la connexion Iroh et le gossip. La DHT sert uniquement à la découverte :
+aucun relais ni serveur Orion n’est utilisé. La bibliothèque Mainline utilise
+ses pairs d’amorçage publics par défaut pour rejoindre la DHT.
+
+Le franchissement NAT et le hole punching sont best-effort. Ils peuvent échouer
+derrière certains NAT symétriques, pare-feux ou lorsque le port externe n’est
+pas conservé. Aucune ouverture de port ni relais n’est configuré
+automatiquement. En cas d’échec, fournissez un NodeID joignable avec
+`--peer <NODE_ID>` ou utilisez mDNS sur le même réseau local.
+`--manual-peers-only` désactive les connexions automatiques à des pairs
+inconnus :
 
 ```sh
 ./target/release/orion-node --peer <NODE_ID>
 ```
 
-Le transport est direct uniquement : les relais et services DNS tiers d’Iroh
-sont désactivés. Sans mDNS local ni relais/annuaire central, un NodeID seul ne
-permet pas de joindre un pair distant derrière un NAT. La connexion Internet
-entre réseaux différents n’est donc pas garantie; le logiciel ne contient
-aucune adresse IP, identité de pair ou adresse d’amorçage prédéfinie.
+Le transport Iroh reste direct uniquement : les relais et services DNS tiers
+d’Iroh sont désactivés. `--peer` requiert une adresse résolue via mDNS, la DHT
+Mainline ou `peers.json`; un NodeID sans adresse ne suffit pas à traverser un
+NAT.
 
 Le binaire Windows précompilé est `orion.exe`; lancez-le dans PowerShell avec
 `.\orion.exe --threads 1`. Le binaire Linux précompilé est `orion-linux`;
@@ -134,9 +145,10 @@ son wallet local déverrouillé.
 La synchronisation P2P, le choix de branche par travail cumulé et la reprise
 après réorganisation sont expérimentaux et n’ont pas subi de tests multi-nœuds
 ou d’audit indépendant. Il n’existe ni snapshot avec preuve d’état, ni
-découverte globale ni bootstrap public exploité; mDNS ne couvre que le LAN.
-`peers.json` et le gossip ne garantissent pas la disponibilité ou la
-convergence. Le wallet accepte un mot de passe vide si l’utilisateur appuie
+découverte globale garantie : la découverte Mainline et le hole punching
+peuvent échouer selon le réseau et la disponibilité des pairs publics
+d’amorçage; mDNS ne couvre que le LAN. `peers.json` et le gossip ne garantissent
+pas la disponibilité ou la convergence. Le wallet accepte un mot de passe vide si l’utilisateur appuie
 sur Entrée; ce mode n’est pas sûr pour des fonds réels. L’API n’a pas
 d’authentification et `/wallet/new` renvoie une nouvelle clé privée. Une
 compilation réussie ne certifie pas la sécurité du consensus ni l’aptitude à

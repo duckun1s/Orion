@@ -8,6 +8,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
 };
 use iroh_gossip::{Event, Gossip, TopicId};
+use mainline::{Dht, Id as MainlineId};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -15,18 +16,24 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write,
-    net::{IpAddr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::{
+    net::UdpSocket,
+    sync::{watch, Mutex, Semaphore},
+};
 
 const SYNC_ALPN: &[u8] = b"/orion/sync/2";
+const DISCOVERY_DOMAIN: &str = "ORION-MAINLINE-DISCOVERY-V1";
+const MAX_DISCOVERY_PACKET_BYTES: usize = 2 * 1024;
+const MAX_PENDING_DISCOVERIES: usize = 512;
 const MAX_SYNC_REQUEST_BYTES: usize = 4 * 1024;
 const MAX_SYNC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SYNC_CONNECTIONS: usize = 4;
@@ -60,6 +67,7 @@ pub struct Network {
     router: Router,
     mdns: ServiceDaemon,
     mdns_service_name: String,
+    discovery_shutdown: watch::Sender<bool>,
 }
 
 impl Network {
@@ -80,6 +88,7 @@ impl Network {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        self.discovery_shutdown.send_replace(true);
         self.router
             .shutdown()
             .await
@@ -369,6 +378,423 @@ fn start_mdns_discovery(
     });
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryPacket {
+    kind: DiscoveryKind,
+    version: u8,
+    chain_id: String,
+    node_id: String,
+    endpoint_port: u16,
+    nonce: [u8; 16],
+    timestamp: u64,
+    recipient: Option<String>,
+    signature: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum DiscoveryKind {
+    Probe,
+    Challenge,
+    Confirm,
+}
+
+#[derive(Serialize)]
+struct DiscoveryPayload<'a> {
+    domain: &'static str,
+    kind: DiscoveryKind,
+    version: u8,
+    chain_id: &'a str,
+    node_id: &'a str,
+    endpoint_port: u16,
+    nonce: &'a [u8; 16],
+    timestamp: u64,
+    recipient: Option<&'a str>,
+}
+
+enum PendingDiscovery {
+    AwaitingChallenge {
+        address: SocketAddrV4,
+        created: Instant,
+    },
+    AwaitingConfirmation {
+        address: SocketAddrV4,
+        node_id: EndpointId,
+        endpoint_port: u16,
+        created: Instant,
+    },
+}
+
+impl PendingDiscovery {
+    fn created(&self) -> Instant {
+        match self {
+            Self::AwaitingChallenge { created, .. }
+            | Self::AwaitingConfirmation { created, .. } => *created,
+        }
+    }
+}
+
+fn discovery_payload(packet: &DiscoveryPacket) -> DiscoveryPayload<'_> {
+    DiscoveryPayload {
+        domain: DISCOVERY_DOMAIN,
+        kind: packet.kind,
+        version: packet.version,
+        chain_id: &packet.chain_id,
+        node_id: &packet.node_id,
+        endpoint_port: packet.endpoint_port,
+        nonce: &packet.nonce,
+        timestamp: packet.timestamp,
+        recipient: packet.recipient.as_deref(),
+    }
+}
+
+fn sign_discovery_packet(
+    secret: &SecretKey,
+    chain_id: &str,
+    endpoint_port: u16,
+    nonce: [u8; 16],
+    kind: DiscoveryKind,
+    recipient: Option<String>,
+) -> Result<Vec<u8>> {
+    let mut packet = DiscoveryPacket {
+        kind,
+        version: 1,
+        chain_id: chain_id.to_owned(),
+        node_id: secret.public().to_string(),
+        endpoint_port,
+        nonce,
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock predates Unix epoch")?
+            .as_secs(),
+        recipient,
+        signature: String::new(),
+    };
+    let payload = serde_json::to_vec(&discovery_payload(&packet))?;
+    packet.signature = hex::encode(secret.sign(&payload).to_bytes());
+    serde_json::to_vec(&packet).context("encoding signed discovery packet")
+}
+
+fn verify_discovery_packet(
+    packet: &DiscoveryPacket,
+    chain_id: &str,
+    now: u64,
+) -> Result<EndpointId> {
+    if packet.version != 1
+        || packet.chain_id != chain_id
+        || packet.endpoint_port == 0
+        || packet.timestamp > now.saturating_add(120)
+        || packet.timestamp.saturating_add(120) < now
+    {
+        return Err(anyhow!("discovery packet has invalid metadata"));
+    }
+    let node_id = EndpointId::from_str(&packet.node_id)
+        .context("discovery packet contains an invalid NodeID")?;
+    let signature: [u8; 64] = hex::decode(&packet.signature)
+        .context("decoding discovery signature")?
+        .try_into()
+        .map_err(|_| anyhow!("discovery signature has an invalid length"))?;
+    let payload = serde_json::to_vec(&discovery_payload(packet))?;
+    node_id
+        .verify(&payload, &iroh::Signature::from_bytes(&signature))
+        .context("discovery packet signature verification failed")?;
+    Ok(node_id)
+}
+
+fn mainline_swarm_id() -> Result<MainlineId> {
+    let genesis_hash = blake3::hash(CHAIN_ID.as_bytes());
+    MainlineId::from_bytes(&genesis_hash.as_bytes()[..20])
+        .context("deriving Mainline infohash from genesis hash")
+}
+
+async fn start_mainline_discovery(
+    secret: SecretKey,
+    node_id: String,
+    chain_id: String,
+    endpoint_port: u16,
+    address_lookup: MemoryLookup,
+    discovered_peers: tokio::sync::mpsc::UnboundedSender<EndpointId>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let socket = Arc::new(
+        UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .context("binding Mainline discovery handshake socket")?,
+    );
+    let discovery_port = socket
+        .local_addr()
+        .context("reading discovery handshake socket address")?
+        .port();
+    let infohash = mainline_swarm_id()?;
+    let dht = Dht::client()
+        .context("starting Mainline DHT client")?
+        .as_async();
+    let pending = Arc::new(Mutex::new(std::collections::HashMap::<
+        [u8; 16],
+        PendingDiscovery,
+    >::new()));
+
+    let listener_socket = socket.clone();
+    let listener_pending = pending.clone();
+    let listener_shutdown = shutdown.clone();
+    let listener_secret = secret.clone();
+    let listener_node_id = node_id.clone();
+    let listener_chain_id = chain_id.clone();
+    tokio::spawn(async move {
+        let mut shutdown = listener_shutdown;
+        let mut buffer = [0u8; MAX_DISCOVERY_PACKET_BYTES];
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                received = listener_socket.recv_from(&mut buffer) => {
+                    let (length, source) = match received {
+                        Ok(result) => result,
+                        Err(error) => {
+                            eprintln!("Mainline discovery receive failed: {error}");
+                            continue;
+                        }
+                    };
+                    if length == buffer.len() {
+                        continue;
+                    }
+                    let packet = match serde_json::from_slice::<DiscoveryPacket>(&buffer[..length]) {
+                        Ok(packet) => packet,
+                        Err(_) => continue,
+                    };
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |duration| duration.as_secs());
+                    let peer_id = match verify_discovery_packet(&packet, &listener_chain_id, now) {
+                        Ok(peer_id) if peer_id.to_string() != listener_node_id => peer_id,
+                        _ => continue,
+                    };
+                    let IpAddr::V4(source_ip) = source.ip() else {
+                        continue;
+                    };
+                    match (packet.kind, packet.recipient.as_deref()) {
+                        (DiscoveryKind::Probe, None) => {
+                            {
+                                let mut pending = listener_pending.lock().await;
+                                let now = Instant::now();
+                                pending.retain(|_, entry| {
+                                    now.duration_since(entry.created())
+                                        < std::time::Duration::from_secs(30)
+                                });
+                                if pending.len() >= MAX_PENDING_DISCOVERIES
+                                    || pending.contains_key(&packet.nonce)
+                                {
+                                    continue;
+                                }
+                                pending.insert(
+                                    packet.nonce,
+                                    PendingDiscovery::AwaitingConfirmation {
+                                        address: SocketAddrV4::new(source_ip, source.port()),
+                                        node_id: peer_id,
+                                        endpoint_port: packet.endpoint_port,
+                                        created: now,
+                                    },
+                                );
+                            }
+                            let challenge = match sign_discovery_packet(
+                                &listener_secret,
+                                &listener_chain_id,
+                                endpoint_port,
+                                packet.nonce,
+                                DiscoveryKind::Challenge,
+                                Some(packet.node_id),
+                            ) {
+                                Ok(challenge) => challenge,
+                                Err(error) => {
+                                    eprintln!("Failed to sign Mainline discovery challenge: {error:#}");
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = listener_socket.send_to(&challenge, source).await {
+                                eprintln!("Failed to send Mainline discovery challenge: {error}");
+                            }
+                        }
+                        (DiscoveryKind::Challenge, Some(recipient))
+                            if recipient == listener_node_id =>
+                        {
+                            let expected = listener_pending.lock().await.remove(&packet.nonce);
+                            if !matches!(
+                                expected,
+                                Some(PendingDiscovery::AwaitingChallenge { address, .. })
+                                    if IpAddr::V4(*address.ip()) == source.ip()
+                            ) {
+                                continue;
+                            }
+                            address_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                                peer_id,
+                                [TransportAddr::Ip(SocketAddr::new(
+                                    IpAddr::V4(source_ip),
+                                    packet.endpoint_port,
+                                ))],
+                            ));
+                            let confirmation = match sign_discovery_packet(
+                                &listener_secret,
+                                &listener_chain_id,
+                                endpoint_port,
+                                packet.nonce,
+                                DiscoveryKind::Confirm,
+                                Some(packet.node_id),
+                            ) {
+                                Ok(confirmation) => confirmation,
+                                Err(error) => {
+                                    eprintln!("Failed to sign Mainline discovery confirmation: {error:#}");
+                                    continue;
+                                }
+                            };
+                            if let Err(error) =
+                                listener_socket.send_to(&confirmation, source).await
+                            {
+                                eprintln!(
+                                    "Failed to send Mainline discovery confirmation: {error}"
+                                );
+                            }
+                            let _ = discovered_peers.send(peer_id);
+                        }
+                        (DiscoveryKind::Confirm, Some(recipient))
+                            if recipient == listener_node_id =>
+                        {
+                            let expected = listener_pending.lock().await.remove(&packet.nonce);
+                            let Some(PendingDiscovery::AwaitingConfirmation {
+                                address,
+                                node_id: expected_id,
+                                endpoint_port: expected_port,
+                                ..
+                            }) = expected
+                            else {
+                                continue;
+                            };
+                            if expected_id != peer_id
+                                || expected_port != packet.endpoint_port
+                                || address != SocketAddrV4::new(source_ip, source.port())
+                            {
+                                continue;
+                            }
+                            address_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                                peer_id,
+                                [TransportAddr::Ip(SocketAddr::new(
+                                    IpAddr::V4(source_ip),
+                                    packet.endpoint_port,
+                                ))],
+                            ));
+                            let _ = discovered_peers.send(peer_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let announce_dht = dht.clone();
+    let mut announce_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut next_announce = std::time::Duration::ZERO;
+        loop {
+            tokio::select! {
+                changed = announce_shutdown.changed() => {
+                    if changed.is_err() || *announce_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(next_announce) => {
+                    next_announce = match announce_dht.announce_peer(infohash, Some(discovery_port)).await {
+                        Ok(_) => std::time::Duration::from_secs(15 * 60),
+                        Err(error) => {
+                            eprintln!("Mainline peer announcement failed: {error}");
+                            std::time::Duration::from_secs(60)
+                        }
+                    };
+                    }
+            }
+        }
+    });
+
+    let lookup_socket = socket;
+    let lookup_pending = pending;
+    let mut lookup_shutdown = shutdown;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(45));
+        loop {
+            tokio::select! {
+                changed = lookup_shutdown.changed() => {
+                    if changed.is_err() || *lookup_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let mut results = dht.get_peers(infohash);
+                    loop {
+                        let peers = tokio::time::timeout(
+                            std::time::Duration::from_secs(20),
+                            results.next(),
+                        )
+                        .await;
+                        let Ok(Some(peers)) = peers else {
+                            break;
+                        };
+                        for peer in peers {
+                            if peer.port() == discovery_port {
+                                continue;
+                            }
+                            let mut nonce = [0u8; 16];
+                            if let Err(error) = getrandom::fill(&mut nonce) {
+                                eprintln!("Could not generate discovery nonce: {error}");
+                                continue;
+                            }
+                            {
+                                let mut pending = lookup_pending.lock().await;
+                                let now = Instant::now();
+                                pending.retain(|_, entry| {
+                                    now.duration_since(entry.created())
+                                        < std::time::Duration::from_secs(30)
+                                });
+                                if pending.len() >= MAX_PENDING_DISCOVERIES {
+                                    continue;
+                                }
+                                pending.insert(
+                                    nonce,
+                                    PendingDiscovery::AwaitingChallenge {
+                                        address: peer,
+                                        created: now,
+                                    },
+                                );
+                            }
+                            let probe = match sign_discovery_packet(
+                                &secret,
+                                &chain_id,
+                                endpoint_port,
+                                nonce,
+                                DiscoveryKind::Probe,
+                                None,
+                            ) {
+                                Ok(probe) => probe,
+                                Err(error) => {
+                                    lookup_pending.lock().await.remove(&nonce);
+                                    eprintln!("Could not sign Mainline discovery probe: {error:#}");
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = lookup_socket.send_to(&probe, peer).await {
+                                lookup_pending.lock().await.remove(&nonce);
+                                eprintln!("Could not send Mainline discovery probe: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 fn persist_peers(path: &Path, peers: &BTreeSet<String>) -> Result<()> {
     let temp_path = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(peers)?;
@@ -400,6 +826,7 @@ pub async fn start(
         }
         key
     };
+    let discovery_key = node_key.clone();
     let address_lookup = MemoryLookup::new();
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(node_key)
@@ -447,7 +874,7 @@ pub async fn start(
         mdns_receiver,
         address_lookup.clone(),
         node_id.clone(),
-        discovered_tx,
+        discovered_tx.clone(),
     );
     let known_path = data_dir.join("peers.json");
     let mut peers: BTreeSet<String> = if known_path.exists() {
@@ -486,11 +913,13 @@ pub async fn start(
             },
         )
         .spawn();
-    let topic = TopicId::from_bytes(*blake3::hash(b"ORION-EXPERIMENTAL-V2").as_bytes());
+    let genesis_hash = *blake3::hash(CHAIN_ID.as_bytes()).as_bytes();
+    let topic = TopicId::from_bytes(genesis_hash);
     let topic = gossip.subscribe(topic, bootstrap_ids).await?;
     let (sender, mut receiver) = topic.split();
     let peers = Arc::new(Mutex::new(peers));
     let active_peers = Arc::new(AtomicUsize::new(0));
+    let (discovery_shutdown, discovery_shutdown_rx) = watch::channel(false);
     let network = Network {
         node_id: node_id.clone(),
         peers: peers.clone(),
@@ -503,7 +932,24 @@ pub async fn start(
         router: router.clone(),
         mdns: mdns.clone(),
         mdns_service_name,
+        discovery_shutdown: discovery_shutdown.clone(),
     };
+
+    if !manual_peers_only {
+        if let Err(error) = start_mainline_discovery(
+            discovery_key,
+            node_id.clone(),
+            CHAIN_ID.to_owned(),
+            endpoint_port,
+            address_lookup.clone(),
+            discovered_tx.clone(),
+            discovery_shutdown_rx,
+        )
+        .await
+        {
+            eprintln!("Global Mainline discovery unavailable: {error:#}");
+        }
+    }
 
     let discovered_network = network.clone();
     tokio::spawn(async move {
@@ -660,4 +1106,78 @@ pub async fn start(
         });
     }
     Ok(network)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_packets_require_a_valid_signature_and_current_chain() {
+        let requester = SecretKey::generate();
+        let responder = SecretKey::generate();
+        let nonce = [7; 16];
+        let requester_id = requester.public().to_string();
+        let responder_id = responder.public().to_string();
+        let encoded = sign_discovery_packet(
+            &requester,
+            CHAIN_ID,
+            12345,
+            nonce,
+            DiscoveryKind::Probe,
+            None,
+        )
+        .unwrap();
+        let mut packet: DiscoveryPacket = serde_json::from_slice(&encoded).unwrap();
+        let now = packet.timestamp;
+        assert_eq!(
+            verify_discovery_packet(&packet, CHAIN_ID, now).unwrap(),
+            requester.public()
+        );
+
+        let encoded = sign_discovery_packet(
+            &responder,
+            CHAIN_ID,
+            23456,
+            nonce,
+            DiscoveryKind::Challenge,
+            Some(requester_id.clone()),
+        )
+        .unwrap();
+        let challenge: DiscoveryPacket = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            verify_discovery_packet(&challenge, CHAIN_ID, now).unwrap(),
+            responder.public()
+        );
+        assert_eq!(challenge.recipient.as_deref(), Some(requester_id.as_str()));
+
+        let encoded = sign_discovery_packet(
+            &requester,
+            CHAIN_ID,
+            12345,
+            nonce,
+            DiscoveryKind::Confirm,
+            Some(responder_id),
+        )
+        .unwrap();
+        let confirmation: DiscoveryPacket = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            verify_discovery_packet(&confirmation, CHAIN_ID, now).unwrap(),
+            requester.public()
+        );
+
+        packet.endpoint_port += 1;
+        assert!(verify_discovery_packet(&packet, CHAIN_ID, now).is_err());
+        packet.endpoint_port -= 1;
+        assert!(verify_discovery_packet(&packet, "different-chain", now).is_err());
+    }
+
+    #[test]
+    fn mainline_swarm_id_uses_the_genesis_hash() {
+        let expected = blake3::hash(CHAIN_ID.as_bytes());
+        assert_eq!(
+            mainline_swarm_id().unwrap(),
+            MainlineId::from_bytes(&expected.as_bytes()[..20]).unwrap()
+        );
+    }
 }
