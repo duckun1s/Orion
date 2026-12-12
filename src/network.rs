@@ -1,4 +1,6 @@
-use crate::blockchain::{Block, Blockchain, Transaction, CHAIN_ID, SYNC_BATCH_MAX};
+use crate::blockchain::{
+    Account, Block, Blockchain, SyncHeader, Transaction, CHAIN_ID, SYNC_BATCH_MAX,
+};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use iroh::{
@@ -13,9 +15,8 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
-    io::Write,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
     str::FromStr,
@@ -30,13 +31,14 @@ use tokio::{
     sync::{watch, Mutex, Semaphore},
 };
 
-const SYNC_ALPN: &[u8] = b"/orion/sync/2";
+const SYNC_ALPN: &[u8] = b"/orion/sync/3";
 const DISCOVERY_DOMAIN: &str = "ORION-MAINLINE-DISCOVERY-V1";
 const MAX_DISCOVERY_PACKET_BYTES: usize = 2 * 1024;
 const MAX_PENDING_DISCOVERIES: usize = 512;
 const MAX_SYNC_REQUEST_BYTES: usize = 4 * 1024;
-const MAX_SYNC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SYNC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SYNC_CONNECTIONS: usize = 4;
+const HEADER_BATCH_MAX: usize = 256;
 const MDNS_SERVICE_TYPE: &str = "_orion._udp.local.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +72,11 @@ fn error_is_invalid_peer_data(error: &str) -> bool {
         "invalid proof-of-work difficulty",
         "invalid cumulative work",
         "invalid synchronized block",
+        "invalid synchronized header",
+        "invalid header commitment",
+        "invalid header cumulative work",
+        "snapshot accounts do not match",
+        "peer headers do not match",
         "invalid transaction nonce",
         "invalid ML-DSA-65 signature",
         "invalid transaction version",
@@ -393,88 +400,132 @@ impl Network {
             return Ok(false);
         }
         let baseline = self.chain.snapshot().cumulative_work;
-        let staging_path = self.data_dir.join("sync-incoming.jsonl");
-        if staging_path.exists() {
-            fs::remove_file(&staging_path)
-                .context("removing stale chain synchronization archive")?;
-        }
-        let mut archive = fs::File::create(&staging_path)
-            .context("creating temporary chain synchronization archive")?;
-        let mut validator = self.chain.sync_validator();
+        let mut header_validator = self.chain.sync_header_validator();
+        let mut headers = Vec::new();
         let mut next_height = 1u64;
         let mut expected_tip = None;
         let mut expected_work = None;
 
         loop {
-            let request = SyncRequest {
-                chain_id: CHAIN_ID.to_owned(),
-                start_height: next_height,
-                max_blocks: SYNC_BATCH_MAX as u8,
-            };
-            let response = self.request_blocks(peer_id, request).await?;
-            if response.chain_id != CHAIN_ID || response.start_height != next_height {
-                return Err(anyhow!("peer returned an invalid chain sync page"));
-            }
-            if expected_tip.is_some_and(|height| height != response.tip_height)
-                || expected_work.is_some_and(|work| work != response.cumulative_work)
+            let response = self
+                .request_sync(
+                    peer_id,
+                    SyncRequest {
+                        chain_id: CHAIN_ID.to_owned(),
+                        kind: SyncKind::Headers,
+                        start_height: next_height,
+                        max_items: HEADER_BATCH_MAX as u16,
+                    },
+                )
+                .await?;
+            validate_sync_response(&response, CHAIN_ID, SyncKind::Headers, next_height)?;
+            set_expected_tip(
+                &mut expected_tip,
+                &mut expected_work,
+                response.tip_height,
+                response.cumulative_work,
+            )?;
+            if response.headers.is_empty()
+                || response.headers.len() > HEADER_BATCH_MAX
+                || next_height + response.headers.len() as u64 - 1 > response.tip_height
+                || !response.blocks.is_empty()
+                || response.snapshot.is_some()
             {
-                return Err(anyhow!("peer chain changed during synchronization"));
-            }
-            expected_tip = Some(response.tip_height);
-            expected_work = Some(response.cumulative_work);
-            if response.cumulative_work <= baseline {
-                return Ok(false);
-            }
-            if response.tip_height < next_height
-                || response.blocks.is_empty()
-                || response.blocks.len() > SYNC_BATCH_MAX
-                || next_height + response.blocks.len() as u64 - 1 > response.tip_height
-            {
-                return Err(anyhow!("peer returned an invalid synchronization page"));
-            }
-            validator.validate_page(next_height, &response.blocks)?;
-            for (offset, block) in response.blocks.iter().enumerate() {
-                if block.header.height != next_height + offset as u64 {
-                    return Err(anyhow!("peer returned a non-contiguous block page"));
+                if response.headers.is_empty() && response.tip_height == 0 && next_height == 1 {
+                    break;
                 }
-                serde_json::to_writer(&mut archive, block)?;
-                archive.write_all(b"\n")?;
+                return Err(anyhow!("peer returned an invalid header page"));
             }
-            next_height += response.blocks.len() as u64;
+            header_validator.validate_page(next_height, &response.headers)?;
+            next_height += response.headers.len() as u64;
+            headers.extend(response.headers);
             if next_height > response.tip_height {
                 break;
             }
         }
-        archive
-            .sync_all()
-            .context("syncing temporary chain archive")?;
-        drop(archive);
         let expected_tip = expected_tip.context("missing peer chain height")?;
         let expected_work = expected_work.context("missing peer cumulative work")?;
-        if next_height != expected_tip.saturating_add(1) {
-            return Err(anyhow!(
-                "peer synchronization ended before its advertised tip"
-            ));
+        if header_validator.tip() != (expected_tip, expected_work) {
+            return Err(anyhow!("peer headers do not match advertised chain work"));
         }
-        if validator.tip() != (expected_tip, expected_work) {
-            return Err(anyhow!("peer archive does not match advertised chain work"));
-        }
-        let changed = self
-            .chain
-            .replace_from_archive(&staging_path, Some((expected_tip, expected_work)))?;
-        if !changed {
+        if expected_work <= baseline {
             return Ok(false);
         }
-        let applied = self.chain.snapshot();
-        if applied.height != expected_tip || applied.cumulative_work != expected_work {
-            return Err(anyhow!(
-                "validated peer archive does not match the advertised chain tip"
-            ));
+
+        let anchor_height = if self.chain.is_archive() {
+            0
+        } else {
+            expected_tip.saturating_sub(50)
+        };
+        let snapshot_response = self
+            .request_sync(
+                peer_id,
+                SyncRequest {
+                    chain_id: CHAIN_ID.to_owned(),
+                    kind: SyncKind::Snapshot,
+                    start_height: anchor_height,
+                    max_items: 1,
+                },
+            )
+            .await?;
+        validate_sync_response(
+            &snapshot_response,
+            CHAIN_ID,
+            SyncKind::Snapshot,
+            anchor_height,
+        )?;
+        let snapshot = snapshot_response
+            .snapshot
+            .ok_or_else(|| anyhow!("peer omitted requested state snapshot"))?;
+        if snapshot.height != anchor_height
+            || snapshot_response.tip_height != expected_tip
+            || snapshot_response.cumulative_work != expected_work
+            || !snapshot_response.headers.is_empty()
+            || !snapshot_response.blocks.is_empty()
+        {
+            return Err(anyhow!("peer returned an invalid state snapshot"));
         }
-        Ok(true)
+
+        let mut blocks = Vec::new();
+        next_height = anchor_height + 1;
+        while next_height <= expected_tip {
+            let response = self
+                .request_sync(
+                    peer_id,
+                    SyncRequest {
+                        chain_id: CHAIN_ID.to_owned(),
+                        kind: SyncKind::Blocks,
+                        start_height: next_height,
+                        max_items: SYNC_BATCH_MAX as u16,
+                    },
+                )
+                .await?;
+            validate_sync_response(&response, CHAIN_ID, SyncKind::Blocks, next_height)?;
+            if response.tip_height != expected_tip || response.cumulative_work != expected_work {
+                return Err(anyhow!("peer chain changed during fast synchronization"));
+            }
+            if response.blocks.is_empty()
+                || response.blocks.len() > SYNC_BATCH_MAX
+                || next_height + response.blocks.len() as u64 - 1 > expected_tip
+                || !response.headers.is_empty()
+                || response.snapshot.is_some()
+            {
+                return Err(anyhow!("peer returned an invalid fast-sync block page"));
+            }
+            next_height += response.blocks.len() as u64;
+            blocks.extend(response.blocks);
+        }
+        self.chain.install_fast_sync(
+            &headers,
+            anchor_height,
+            snapshot.accounts,
+            &blocks,
+            expected_tip,
+            expected_work,
+        )
     }
 
-    async fn request_blocks(
+    async fn request_sync(
         &self,
         peer_id: EndpointId,
         request: SyncRequest,
@@ -521,18 +572,71 @@ impl Network {
 #[serde(deny_unknown_fields)]
 struct SyncRequest {
     chain_id: String,
+    kind: SyncKind,
     start_height: u64,
-    max_blocks: u8,
+    max_items: u16,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SyncKind {
+    Headers,
+    Snapshot,
+    Blocks,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StateSnapshotData {
+    height: u64,
+    accounts: BTreeMap<String, Account>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SyncResponse {
     chain_id: String,
+    kind: SyncKind,
     start_height: u64,
     tip_height: u64,
     cumulative_work: u128,
+    #[serde(default)]
+    headers: Vec<SyncHeader>,
+    #[serde(default)]
+    snapshot: Option<StateSnapshotData>,
+    #[serde(default)]
     blocks: Vec<Block>,
+}
+
+fn validate_sync_response(
+    response: &SyncResponse,
+    chain_id: &str,
+    kind: SyncKind,
+    start_height: u64,
+) -> Result<()> {
+    if response.chain_id != chain_id
+        || response.kind != kind
+        || response.start_height != start_height
+    {
+        return Err(anyhow!("peer returned an invalid chain sync page"));
+    }
+    Ok(())
+}
+
+fn set_expected_tip(
+    expected_tip: &mut Option<u64>,
+    expected_work: &mut Option<u128>,
+    tip_height: u64,
+    cumulative_work: u128,
+) -> Result<()> {
+    if expected_tip.is_some_and(|tip| tip != tip_height)
+        || expected_work.is_some_and(|work| work != cumulative_work)
+    {
+        return Err(anyhow!("peer chain changed during synchronization"));
+    }
+    *expected_tip = Some(tip_height);
+    *expected_work = Some(cumulative_work);
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -579,30 +683,88 @@ impl SyncProtocol {
         .context("timed out receiving sync request")??;
         let request: SyncRequest =
             serde_json::from_slice(&request).context("decoding sync request")?;
-        if request.chain_id != CHAIN_ID
-            || request.start_height == 0
-            || request.max_blocks == 0
-            || usize::from(request.max_blocks) > SYNC_BATCH_MAX
-        {
+        if request.chain_id != CHAIN_ID {
             return Err(anyhow!("invalid chain sync request"));
         }
-        let (tip_height, cumulative_work, blocks) = self
-            .chain
-            .export_sync_page(request.start_height, usize::from(request.max_blocks))?;
+        let (tip_height, cumulative_work) = {
+            let snapshot = self.chain.snapshot();
+            (snapshot.height, snapshot.cumulative_work)
+        };
         let mut response = SyncResponse {
             chain_id: CHAIN_ID.to_owned(),
+            kind: request.kind,
             start_height: request.start_height,
             tip_height,
             cumulative_work,
-            blocks,
+            headers: Vec::new(),
+            snapshot: None,
+            blocks: Vec::new(),
         };
+        match request.kind {
+            SyncKind::Headers => {
+                if request.start_height == 0
+                    || request.max_items == 0
+                    || usize::from(request.max_items) > HEADER_BATCH_MAX
+                {
+                    return Err(anyhow!("invalid header sync request"));
+                }
+                let (tip, work, headers) = self
+                    .chain
+                    .export_header_page(request.start_height, usize::from(request.max_items))?;
+                response.tip_height = tip;
+                response.cumulative_work = work;
+                response.headers = headers;
+            }
+            SyncKind::Snapshot => {
+                if request.max_items != 1 || request.start_height > tip_height {
+                    return Err(anyhow!("invalid state snapshot request"));
+                }
+                let snapshot = self.chain.export_state_snapshot(request.start_height)?;
+                response.snapshot = Some(StateSnapshotData {
+                    height: snapshot.height,
+                    accounts: snapshot.accounts,
+                });
+            }
+            SyncKind::Blocks => {
+                if request.start_height == 0
+                    || request.max_items == 0
+                    || usize::from(request.max_items) > SYNC_BATCH_MAX
+                {
+                    return Err(anyhow!("invalid block sync request"));
+                }
+                let (tip, work, blocks) = self
+                    .chain
+                    .export_sync_page(request.start_height, usize::from(request.max_items))?;
+                response.tip_height = tip;
+                response.cumulative_work = work;
+                response.blocks = blocks;
+            }
+        }
         let mut encoded = serde_json::to_vec(&response)?;
-        while encoded.len() > MAX_SYNC_RESPONSE_BYTES && !response.blocks.is_empty() {
-            response.blocks.pop();
+        while encoded.len() > MAX_SYNC_RESPONSE_BYTES
+            && (!response.blocks.is_empty() || !response.headers.is_empty())
+        {
+            if !response.blocks.is_empty() {
+                response.blocks.pop();
+            } else {
+                response.headers.pop();
+            }
             encoded = serde_json::to_vec(&response)?;
         }
-        if request.start_height <= tip_height && response.blocks.is_empty() {
+        if encoded.len() > MAX_SYNC_RESPONSE_BYTES {
+            return Err(anyhow!("state snapshot exceeds maximum sync response size"));
+        }
+        if request.kind == SyncKind::Blocks
+            && request.start_height <= tip_height
+            && response.blocks.is_empty()
+        {
             return Err(anyhow!("block exceeds maximum sync response size"));
+        }
+        if request.kind == SyncKind::Headers
+            && request.start_height <= tip_height
+            && response.headers.is_empty()
+        {
+            return Err(anyhow!("header page exceeds maximum response size"));
         }
         send.write_all(&encoded)
             .await

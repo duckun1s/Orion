@@ -45,6 +45,8 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long)]
     wallet_path: Option<PathBuf>,
+    #[arg(long, help = "Retain the complete block history from genesis")]
+    archive: bool,
 }
 
 fn default_api_address() -> SocketAddr {
@@ -67,7 +69,7 @@ async fn main() -> Result<()> {
     let wallet = crypto::load_or_create_wallet(&wallet_path)?;
     println!("Wallet: {}", wallet.address);
 
-    let chain = Arc::new(Blockchain::open(&args.data_dir)?);
+    let chain = Arc::new(open_blockchain(&args.data_dir, args.archive)?);
     let net = network::start(
         chain.clone(),
         &args.data_dir,
@@ -112,6 +114,17 @@ async fn main() -> Result<()> {
     api.abort();
     outcome?;
     Ok(())
+}
+
+fn open_blockchain(data_dir: &std::path::Path, archive: bool) -> Result<Blockchain> {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("ORION_TEST_INITIAL_BITS") {
+        let bits: u16 = value
+            .parse()
+            .context("parsing test-only initial difficulty")?;
+        return Blockchain::open_with_initial_bits_and_archive(data_dir, bits, archive);
+    }
+    Blockchain::open_with_archive(data_dir, archive)
 }
 
 fn start_mining(

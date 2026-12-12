@@ -21,7 +21,7 @@ use std::{
 };
 
 const MDNS_SERVICE_TYPE: &str = "_orion._udp.local.";
-const SYNC_ALPN: &[u8] = b"/orion/sync/2";
+const SYNC_ALPN: &[u8] = b"/orion/sync/3";
 const CHAIN_ID: &str = "ORION-EXPERIMENTAL-V3";
 const MINER: &str = "orn1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
@@ -71,6 +71,7 @@ impl TestNode {
             .arg("--wallet-path")
             .arg(&wallet_path)
             .env("ORION_WALLET_PASS", "integration-test-only")
+            .env("ORION_TEST_INITIAL_BITS", "1")
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(log));
         if let Some(peer) = peer {
@@ -445,6 +446,51 @@ fn fork_syncs_peer_to_peer_and_invalid_remote_chain_is_rejected() {
     assert_eq!(invalid.status()["cumulative_work"].as_u64(), Some(0));
     drop(invalid);
     drop(fake_peer);
+}
+
+#[test]
+fn fast_sync_uses_a_verified_snapshot_and_only_recent_blocks() {
+    let workspace = TempWorkspace(temp_workspace());
+    let mut source = TestNode::start(&workspace, "fast-source", None);
+    for _ in 0..121 {
+        source.mine_one_block();
+    }
+    assert_eq!(source.status()["height"].as_u64(), Some(121));
+    let source_blocks =
+        fs::read_to_string(workspace.join("fast-source-data/blocks.jsonl")).unwrap();
+    assert_eq!(source_blocks.lines().count(), 100);
+    let source_checkpoint: serde_json::Value = serde_json::from_slice(
+        &fs::read(workspace.join("fast-source-data/checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(source_checkpoint["snapshot"]["height"].as_u64(), Some(21));
+    source.stop();
+    let source = TestNode::start(&workspace, "fast-source", None);
+    assert_eq!(source.status()["height"].as_u64(), Some(121));
+
+    let joining = TestNode::start(&workspace, "fast-joining", Some(&source.node_id()));
+    wait_until(Duration::from_secs(60), "fast synchronization", || {
+        joining.status()["current_hash"] == source.status()["current_hash"]
+    });
+    assert_eq!(joining.status()["height"].as_u64(), Some(121));
+    let joining_blocks =
+        fs::read_to_string(workspace.join("fast-joining-data/blocks.jsonl")).unwrap();
+    assert_eq!(joining_blocks.lines().count(), 50);
+    let joining_checkpoint: serde_json::Value = serde_json::from_slice(
+        &fs::read(workspace.join("fast-joining-data/checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(joining_checkpoint["snapshot"]["height"].as_u64(), Some(71));
+
+    joining.mine_one_block();
+    assert_eq!(joining.status()["height"].as_u64(), Some(122));
+    assert_eq!(
+        fs::read_to_string(workspace.join("fast-joining-data/blocks.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        51
+    );
 }
 
 #[tokio::test]

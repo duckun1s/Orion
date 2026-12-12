@@ -16,6 +16,7 @@ pub const REWARD: u64 = 1_000_000;
 pub const MAX_MEMO_BYTES: usize = 1_024;
 const MAX_TXS: usize = 128;
 const WINDOW: usize = 50;
+const PRUNE_WINDOW: usize = 100;
 const INITIAL_BITS: u16 = 22;
 const MAX_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 pub const SYNC_BATCH_MAX: usize = 4;
@@ -31,6 +32,62 @@ pub struct Transaction {
     pub nonce: u64,
     pub memo: String,
     pub signature: String,
+}
+
+fn validate_state_snapshot(snapshot: &ChainSnapshot, initial_bits: u16) -> Result<()> {
+    if snapshot.height == 0 {
+        anyhow::ensure!(
+            snapshot == &genesis_snapshot(initial_bits),
+            "invalid genesis state snapshot"
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        snapshot.headers.len() as u64 == snapshot.height,
+        "snapshot header history does not match its height"
+    );
+    let mut validator = SyncHeaderValidator::with_initial_bits(initial_bits);
+    let mut work = 0u128;
+    let mut records = Vec::with_capacity(snapshot.headers.len());
+    for header in &snapshot.headers {
+        work = work
+            .checked_add(work_for(header.target_zero_bits)?)
+            .ok_or_else(|| anyhow!("cumulative work overflow"))?;
+        records.push(SyncHeader {
+            header: header.clone(),
+            hash: block_hash(header)?,
+            cumulative_work: work,
+        });
+    }
+    validator.validate_page(1, &records)?;
+    let expected = validator.snapshot_at(snapshot.height)?;
+    anyhow::ensure!(
+        snapshot.current_hash == expected.current_hash
+            && snapshot.cumulative_work == expected.cumulative_work
+            && snapshot.target_zero_bits == expected.target_zero_bits,
+        "snapshot metadata does not match its header history"
+    );
+    let header = snapshot
+        .headers
+        .last()
+        .ok_or_else(|| anyhow!("snapshot has no tip header"))?;
+    anyhow::ensure!(
+        accounts_root(&snapshot.accounts) == header.state_root,
+        "snapshot accounts do not match the committed state root"
+    );
+    Ok(())
+}
+
+fn validate_checkpoint(checkpoint: &ChainSnapshot, initial_bits: u16) -> Result<()> {
+    validate_state_snapshot(checkpoint, initial_bits)
+}
+
+fn next_target(headers: &[BlockHeader], initial_bits: u16) -> u16 {
+    let mut target = initial_bits;
+    for end in (10..=headers.len()).step_by(10) {
+        target = retarget(&headers[..end], target);
+    }
+    target
 }
 
 #[derive(Serialize)]
@@ -91,6 +148,13 @@ pub struct Block {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncHeader {
+    pub header: BlockHeader,
+    pub hash: String,
+    pub cumulative_work: u128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub balance: u64,
     pub nonce: u64,
@@ -129,11 +193,13 @@ struct PersistedState {
 
 struct Inner {
     snapshot: ChainSnapshot,
+    checkpoint: ChainSnapshot,
     blocks: VecDeque<Block>,
     mempool: Vec<Transaction>,
     jobs: BTreeMap<String, Work>,
     initial_bits: u16,
     block_offsets: Vec<u64>,
+    archive: bool,
 }
 
 pub struct Blockchain {
@@ -142,15 +208,32 @@ pub struct Blockchain {
 }
 
 impl Blockchain {
+    #[cfg(test)]
     pub fn open(data_dir: &Path) -> Result<Self> {
-        Self::open_with_initial_bits(data_dir, INITIAL_BITS)
+        Self::open_with_archive(data_dir, false)
     }
 
-    fn open_with_initial_bits(data_dir: &Path, initial_bits: u16) -> Result<Self> {
+    pub fn open_with_archive(data_dir: &Path, archive: bool) -> Result<Self> {
+        Self::open_with_initial_bits_and_archive(data_dir, INITIAL_BITS, archive)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_initial_bits(data_dir: &Path, initial_bits: u16) -> Result<Self> {
+        Self::open_with_initial_bits_and_archive(data_dir, initial_bits, false)
+    }
+
+    pub(crate) fn open_with_initial_bits_and_archive(
+        data_dir: &Path,
+        initial_bits: u16,
+        archive: bool,
+    ) -> Result<Self> {
         fs::create_dir_all(data_dir)?;
         let state_path = data_dir.join("state.json");
         let archive_path = data_dir.join("blocks.jsonl");
+        let checkpoint_path = data_dir.join("checkpoint.json");
         let reorg_path = data_dir.join("reorg_in_progress");
+        let prune_path = data_dir.join("prune_in_progress");
+        let fast_sync_path = data_dir.join("fast_sync_in_progress");
         if !archive_path.exists() && state_path.exists() {
             return Err(anyhow!(
                 "V1 state cannot be migrated safely: back up and remove the old data directory to start Orion V2"
@@ -174,11 +257,24 @@ impl Blockchain {
         } else {
             None
         };
+        let checkpoint = load_checkpoint(
+            data_dir,
+            &checkpoint_path,
+            &archive_path,
+            initial_bits,
+            prune_path.exists() || fast_sync_path.exists(),
+        )?;
+        if archive && checkpoint.height > 0 {
+            return Err(anyhow!(
+                "archive mode must be enabled before pruning begins"
+            ));
+        }
         let (snapshot, blocks, block_offsets) = if archive_path.exists() {
             replay_archive(
                 &archive_path,
                 initial_bits,
-                if reorg_path.exists() {
+                &checkpoint,
+                if reorg_path.exists() || prune_path.exists() || fast_sync_path.exists() {
                     None
                 } else {
                     persisted.as_ref().map(|state| &state.snapshot)
@@ -194,22 +290,43 @@ impl Blockchain {
                     "state snapshot is ahead of the empty canonical block archive"
                 ));
             }
-            (genesis_snapshot(initial_bits), VecDeque::new(), Vec::new())
+            if checkpoint.height > 0 {
+                return Err(anyhow!("checkpoint is ahead of the empty block store"));
+            }
+            (checkpoint.clone(), VecDeque::new(), Vec::new())
         };
+        if checkpoint_path.exists() || checkpoint.height > 0 {
+            validate_checkpoint(&checkpoint, initial_bits)?;
+        }
         let chain = Self {
             data_dir: data_dir.to_path_buf(),
             inner: Mutex::new(Inner {
                 snapshot,
+                checkpoint,
                 blocks,
                 mempool: Vec::new(),
                 jobs: BTreeMap::new(),
                 initial_bits,
                 block_offsets,
+                archive,
             }),
         };
+        {
+            let mut inner = chain.inner.lock().expect("chain mutex poisoned");
+            chain.prune_locked(&mut inner)?;
+        }
         chain.persist()?;
         if reorg_path.exists() {
             fs::remove_file(reorg_path).context("clearing recovered reorganization marker")?;
+        }
+        for marker in [prune_path, fast_sync_path] {
+            if marker.exists() {
+                fs::remove_file(marker).context("clearing recovered chain update marker")?;
+            }
+        }
+        let pending_checkpoint = data_dir.join("checkpoint.pending.json");
+        if pending_checkpoint.exists() {
+            fs::remove_file(pending_checkpoint).context("clearing recovered pending checkpoint")?;
         }
         Ok(chain)
     }
@@ -264,8 +381,12 @@ impl Blockchain {
                 Vec::new(),
             ));
         }
-        let start =
-            usize::try_from(start_height - 1).context("block height exceeds platform range")?;
+        let checkpoint_height = inner.checkpoint.height;
+        if start_height <= checkpoint_height {
+            return Err(anyhow!("requested block was pruned"));
+        }
+        let start = usize::try_from(start_height - checkpoint_height - 1)
+            .context("block height exceeds platform range")?;
         let end = start.saturating_add(limit).min(inner.block_offsets.len());
         let height = inner.snapshot.height;
         let cumulative_work = inner.snapshot.cumulative_work;
@@ -282,6 +403,211 @@ impl Blockchain {
         Ok((height, cumulative_work, blocks))
     }
 
+    pub fn export_header_page(
+        &self,
+        start_height: u64,
+        limit: usize,
+    ) -> Result<(u64, u128, Vec<SyncHeader>)> {
+        if start_height == 0 || limit == 0 || limit > 256 {
+            return Err(anyhow!("invalid header export range"));
+        }
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        let tip = inner.snapshot.height;
+        let start = usize::try_from(start_height - 1).context("header height exceeds range")?;
+        if start_height > tip {
+            return Ok((tip, inner.snapshot.cumulative_work, Vec::new()));
+        }
+        let end = start
+            .saturating_add(limit)
+            .min(inner.snapshot.headers.len());
+        let mut work = 0u128;
+        let mut records = Vec::with_capacity(end.saturating_sub(start));
+        for (index, header) in inner.snapshot.headers.iter().take(end).enumerate() {
+            work = work
+                .checked_add(work_for(header.target_zero_bits)?)
+                .ok_or_else(|| anyhow!("cumulative work overflow"))?;
+            if index >= start {
+                records.push(SyncHeader {
+                    header: header.clone(),
+                    hash: block_hash(header)?,
+                    cumulative_work: work,
+                });
+            }
+        }
+        Ok((tip, inner.snapshot.cumulative_work, records))
+    }
+
+    pub fn export_state_snapshot(&self, height: u64) -> Result<ChainSnapshot> {
+        let inner = self.inner.lock().expect("chain mutex poisoned");
+        if height < inner.checkpoint.height || height > inner.snapshot.height {
+            return Err(anyhow!(
+                "requested state snapshot is outside retained history"
+            ));
+        }
+        let mut snapshot = inner.checkpoint.clone();
+        if height == snapshot.height {
+            return Ok(snapshot);
+        }
+        let start = usize::try_from(snapshot.height + 1 - inner.checkpoint.height)
+            .context("snapshot height exceeds platform range")?;
+        let end = usize::try_from(height - inner.checkpoint.height)
+            .context("snapshot height exceeds platform range")?;
+        let mut archive = File::open(self.data_dir.join("blocks.jsonl"))?;
+        for offset in &inner.block_offsets[start - 1..end] {
+            archive.seek(SeekFrom::Start(*offset))?;
+            let mut line = Vec::new();
+            BufReader::new(&mut archive).read_until(b'\n', &mut line)?;
+            let block: Block = serde_json::from_slice(&line)?;
+            apply_block(&mut snapshot, &block)?;
+        }
+        Ok(snapshot)
+    }
+
+    pub fn install_fast_sync(
+        &self,
+        headers: &[SyncHeader],
+        anchor_height: u64,
+        anchor_accounts: BTreeMap<String, Account>,
+        blocks: &[Block],
+        expected_tip: u64,
+        expected_work: u128,
+    ) -> Result<bool> {
+        let initial_bits = self
+            .inner
+            .lock()
+            .expect("chain mutex poisoned")
+            .initial_bits;
+        let mut header_validator = SyncHeaderValidator::with_initial_bits(initial_bits);
+        if !headers.is_empty() {
+            header_validator.validate_page(1, headers)?;
+        }
+        if header_validator.tip() != (expected_tip, expected_work) {
+            return Err(anyhow!("peer headers do not match advertised chain tip"));
+        }
+        anyhow::ensure!(
+            anchor_height <= expected_tip,
+            "snapshot anchor is beyond the advertised tip"
+        );
+        if !self.is_archive() {
+            anyhow::ensure!(
+                anchor_height == expected_tip.saturating_sub(WINDOW as u64),
+                "fast-sync snapshot is not at the expected retained-window boundary"
+            );
+        }
+        let mut checkpoint = header_validator.snapshot_at(anchor_height)?;
+        checkpoint.accounts = anchor_accounts;
+        if anchor_height == 0 {
+            anyhow::ensure!(
+                checkpoint.accounts.is_empty(),
+                "genesis snapshot contains account data"
+            );
+        } else {
+            let committed_root = checkpoint
+                .headers
+                .last()
+                .ok_or_else(|| anyhow!("state snapshot anchor has no header"))?
+                .state_root
+                .clone();
+            anyhow::ensure!(
+                accounts_root(&checkpoint.accounts) == committed_root,
+                "snapshot accounts do not match the committed state root"
+            );
+        }
+        let mut validator = SyncValidator::from_snapshot(checkpoint.clone(), initial_bits)?;
+        if blocks.len() as u64 != expected_tip.saturating_sub(anchor_height) {
+            return Err(anyhow!("peer sent an incomplete fast-sync block window"));
+        }
+        if !blocks.is_empty() {
+            validator.validate_page(anchor_height + 1, blocks)?;
+        }
+        if validator.tip() != (expected_tip, expected_work) {
+            return Err(anyhow!(
+                "fast-sync block window does not reach advertised tip"
+            ));
+        }
+        if self.inner.lock().expect("chain mutex poisoned").archive && anchor_height > 0 {
+            return Err(anyhow!(
+                "archive mode requires a peer that can provide the full block history"
+            ));
+        }
+
+        let candidate = validator.snapshot;
+        let mut inner = self.inner.lock().expect("chain mutex poisoned");
+        if candidate.cumulative_work <= inner.snapshot.cumulative_work {
+            return Ok(false);
+        }
+        let fork_height = inner
+            .snapshot
+            .headers
+            .iter()
+            .zip(&candidate.headers)
+            .take_while(|(left, right)| left == right)
+            .count() as u64;
+        if inner.snapshot.height.saturating_sub(fork_height) > WINDOW as u64 {
+            return Err(anyhow!(
+                "fast-sync fork point is outside the retained reorganization window"
+            ));
+        }
+
+        let included: std::collections::BTreeSet<_> = blocks
+            .iter()
+            .flat_map(|block| block.transactions.iter())
+            .filter_map(|tx| tx.id().ok())
+            .collect();
+        let mut pending = inner.mempool.clone();
+        pending.extend(
+            inner
+                .blocks
+                .iter()
+                .filter(|block| block.header.height > fork_height)
+                .flat_map(|block| block.transactions.iter().cloned()),
+        );
+        let mut mempool = Vec::new();
+        for tx in pending {
+            if !tx.id().is_ok_and(|id| included.contains(&id))
+                && mempool.len() < MAX_TXS
+                && validate_pool_transaction(&candidate, &mempool, &tx).is_ok()
+            {
+                mempool.push(tx);
+            }
+        }
+
+        let canonical_path = self.data_dir.join("blocks.jsonl");
+        let staged_path = self.data_dir.join("fast-sync-incoming.jsonl");
+        let (block_offsets, retained_blocks) = write_fast_sync_archive(&staged_path, blocks)?;
+        let pending_path = self.data_dir.join("checkpoint.pending.json");
+        atomic_json(
+            &pending_path,
+            &PersistedState {
+                chain_id: CHAIN_ID.to_owned(),
+                initial_bits,
+                snapshot: checkpoint.clone(),
+            },
+        )?;
+        let marker_path = self.data_dir.join("fast_sync_in_progress");
+        File::create(&marker_path)
+            .context("creating fast-sync installation marker")?
+            .sync_all()
+            .context("syncing fast-sync installation marker")?;
+        fs::rename(&staged_path, &canonical_path)
+            .context("installing fast-synchronized block window")?;
+        inner.snapshot = candidate;
+        inner.checkpoint = checkpoint;
+        inner.blocks = retained_blocks;
+        inner.block_offsets = block_offsets;
+        inner.mempool = mempool;
+        inner.jobs.clear();
+        self.persist_locked(&inner)?;
+        fs::remove_file(marker_path).context("clearing fast-sync installation marker")?;
+        fs::remove_file(pending_path).context("clearing pending fast-sync checkpoint")?;
+        Ok(true)
+    }
+
+    pub fn is_archive(&self) -> bool {
+        self.inner.lock().expect("chain mutex poisoned").archive
+    }
+
+    #[cfg(test)]
     pub fn replace_from_archive(
         &self,
         candidate_path: &Path,
@@ -295,8 +621,12 @@ impl Blockchain {
             .lock()
             .expect("chain mutex poisoned")
             .initial_bits;
-        let (candidate_snapshot, candidate_blocks, candidate_offsets) =
-            replay_archive(candidate_path, initial_bits, None)?;
+        let (candidate_snapshot, candidate_blocks, candidate_offsets) = replay_archive(
+            candidate_path,
+            initial_bits,
+            &genesis_snapshot(initial_bits),
+            None,
+        )?;
         if expected_tip.is_some_and(|(height, work)| {
             candidate_snapshot.height != height || candidate_snapshot.cumulative_work != work
         }) {
@@ -354,15 +684,13 @@ impl Blockchain {
         Ok(true)
     }
 
-    pub fn sync_validator(&self) -> SyncValidator {
+    pub fn sync_header_validator(&self) -> SyncHeaderValidator {
         let initial_bits = self
             .inner
             .lock()
             .expect("chain mutex poisoned")
             .initial_bits;
-        SyncValidator {
-            snapshot: genesis_snapshot(initial_bits),
-        }
+        SyncHeaderValidator::with_initial_bits(initial_bits)
     }
 
     pub fn add_transaction(&self, tx: Transaction) -> Result<()> {
@@ -471,6 +799,7 @@ impl Blockchain {
         while inner.blocks.len() > WINDOW {
             inner.blocks.pop_front();
         }
+        self.prune_locked(&mut inner)?;
         self.persist_locked(&inner)
     }
 
@@ -500,6 +829,7 @@ impl Blockchain {
         let mut candidate = replay_archive_prefix(
             &self.data_dir.join("blocks.jsonl"),
             inner.initial_bits,
+            &inner.checkpoint,
             fork_height,
         )?;
         if candidate.current_hash != *fork_hash {
@@ -552,8 +882,12 @@ impl Blockchain {
         let marker_path = self.data_dir.join("reorg_in_progress");
         let marker = File::create(&marker_path).context("creating reorganization marker")?;
         marker.sync_all().context("syncing reorganization marker")?;
-        let block_offsets =
-            rewrite_archive(&self.data_dir.join("blocks.jsonl"), fork_height, &branch)?;
+        let block_offsets = rewrite_archive(
+            &self.data_dir.join("blocks.jsonl"),
+            inner.checkpoint.height,
+            fork_height,
+            &branch,
+        )?;
 
         let mut pending = inner.mempool.clone();
         pending.extend(
@@ -581,6 +915,7 @@ impl Blockchain {
         inner.blocks = replacement_blocks;
         inner.block_offsets = block_offsets;
         inner.jobs.clear();
+        self.prune_locked(&mut inner)?;
         self.persist_locked(&inner)?;
         fs::remove_file(marker_path).context("clearing reorganization marker")?;
         Ok(true)
@@ -589,6 +924,49 @@ impl Blockchain {
     fn persist(&self) -> Result<()> {
         let inner = self.inner.lock().expect("chain mutex poisoned");
         self.persist_locked(&inner)
+    }
+
+    fn prune_locked(&self, inner: &mut Inner) -> Result<()> {
+        if inner.archive || inner.block_offsets.len() <= PRUNE_WINDOW {
+            return Ok(());
+        }
+        let remove_count = inner.block_offsets.len() - PRUNE_WINDOW;
+        let archive_path = self.data_dir.join("blocks.jsonl");
+        let mut archive = File::open(&archive_path)?;
+        let mut checkpoint = inner.checkpoint.clone();
+        for offset in inner.block_offsets.iter().take(remove_count) {
+            archive.seek(SeekFrom::Start(*offset))?;
+            let mut line = Vec::new();
+            BufReader::new(&mut archive).read_until(b'\n', &mut line)?;
+            let block: Block = serde_json::from_slice(&line)
+                .context("decoding block while advancing pruning checkpoint")?;
+            apply_block(&mut checkpoint, &block)?;
+        }
+        let retained_offset = inner.block_offsets[remove_count];
+        let pending_path = self.data_dir.join("checkpoint.pending.json");
+        atomic_json(
+            &pending_path,
+            &PersistedState {
+                chain_id: CHAIN_ID.to_owned(),
+                initial_bits: inner.initial_bits,
+                snapshot: checkpoint.clone(),
+            },
+        )?;
+        let marker_path = self.data_dir.join("prune_in_progress");
+        File::create(&marker_path)
+            .context("creating pruning marker")?
+            .sync_all()
+            .context("syncing pruning marker")?;
+        rewrite_archive_suffix(&archive_path, retained_offset)?;
+        inner.checkpoint = checkpoint;
+        inner.block_offsets = inner.block_offsets[remove_count..]
+            .iter()
+            .map(|offset| offset - retained_offset)
+            .collect();
+        self.persist_locked(inner)?;
+        fs::remove_file(marker_path).context("clearing pruning marker")?;
+        fs::remove_file(pending_path).context("clearing pending checkpoint")?;
+        Ok(())
     }
 
     fn persist_locked(&self, inner: &Inner) -> Result<()> {
@@ -601,12 +979,74 @@ impl Blockchain {
             },
         )?;
         atomic_json(
+            &self.data_dir.join("checkpoint.json"),
+            &PersistedState {
+                chain_id: CHAIN_ID.to_owned(),
+                initial_bits: inner.initial_bits,
+                snapshot: inner.checkpoint.clone(),
+            },
+        )?;
+        atomic_json(
             &self.data_dir.join("blocks_window.json"),
             &BlockWindow {
                 blocks: inner.blocks.clone(),
             },
         )
     }
+}
+
+fn load_checkpoint(
+    data_dir: &Path,
+    checkpoint_path: &Path,
+    archive_path: &Path,
+    initial_bits: u16,
+    update_in_progress: bool,
+) -> Result<ChainSnapshot> {
+    let pending_path = data_dir.join("checkpoint.pending.json");
+    let pending = if update_in_progress && pending_path.exists() {
+        let value: PersistedState =
+            serde_json::from_slice(&fs::read(&pending_path).context("reading pending checkpoint")?)
+                .context("invalid pending checkpoint")?;
+        Some(value)
+    } else {
+        None
+    };
+    if let Some(pending) = pending {
+        if pending.chain_id != CHAIN_ID || pending.initial_bits != initial_bits {
+            return Err(anyhow!("pending checkpoint belongs to another chain"));
+        }
+        let first_height = read_first_archive_height(archive_path)?;
+        if first_height == Some(pending.snapshot.height.saturating_add(1)) {
+            return Ok(pending.snapshot);
+        }
+    }
+    if checkpoint_path.exists() {
+        let persisted: PersistedState =
+            serde_json::from_slice(&fs::read(checkpoint_path).context("reading checkpoint.json")?)
+                .context("invalid checkpoint.json")?;
+        if persisted.chain_id != CHAIN_ID || persisted.initial_bits != initial_bits {
+            return Err(anyhow!("checkpoint belongs to another chain configuration"));
+        }
+        Ok(persisted.snapshot)
+    } else {
+        Ok(genesis_snapshot(initial_bits))
+    }
+}
+
+fn read_first_archive_height(path: &Path) -> Result<Option<u64>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut line = Vec::new();
+    BufReader::new(file).read_until(b'\n', &mut line)?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let block: Block =
+        serde_json::from_slice(&line).context("decoding first stored block header")?;
+    Ok(Some(block.header.height))
 }
 
 fn genesis_snapshot(initial_bits: u16) -> ChainSnapshot {
@@ -624,7 +1064,63 @@ pub struct SyncValidator {
     snapshot: ChainSnapshot,
 }
 
+pub struct SyncHeaderValidator {
+    snapshot: ChainSnapshot,
+    initial_bits: u16,
+}
+
+impl SyncHeaderValidator {
+    fn with_initial_bits(initial_bits: u16) -> Self {
+        Self {
+            snapshot: genesis_snapshot(initial_bits),
+            initial_bits,
+        }
+    }
+
+    pub fn validate_page(&mut self, start_height: u64, headers: &[SyncHeader]) -> Result<()> {
+        if headers.is_empty() || start_height != self.snapshot.height.saturating_add(1) {
+            return Err(anyhow!("non-contiguous header synchronization page"));
+        }
+        for record in headers {
+            apply_header(&mut self.snapshot, record)?;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot_at(&self, height: u64) -> Result<ChainSnapshot> {
+        if height > self.snapshot.height {
+            return Err(anyhow!("requested header height is unavailable"));
+        }
+        let mut snapshot = self.snapshot.clone();
+        snapshot
+            .headers
+            .truncate(usize::try_from(height).context("header height exceeds platform range")?);
+        if let Some(record) = snapshot.headers.last() {
+            snapshot.height = height;
+            snapshot.current_hash = block_hash(record)?;
+            snapshot.cumulative_work =
+                snapshot.headers.iter().try_fold(0u128, |work, header| {
+                    work.checked_add(work_for(header.target_zero_bits)?)
+                        .ok_or_else(|| anyhow!("cumulative work overflow"))
+                })?;
+            snapshot.target_zero_bits = next_target(&snapshot.headers, self.initial_bits);
+        } else {
+            snapshot = genesis_snapshot(self.initial_bits);
+        }
+        Ok(snapshot)
+    }
+
+    pub fn tip(&self) -> (u64, u128) {
+        (self.snapshot.height, self.snapshot.cumulative_work)
+    }
+}
+
 impl SyncValidator {
+    pub fn from_snapshot(snapshot: ChainSnapshot, initial_bits: u16) -> Result<Self> {
+        validate_state_snapshot(&snapshot, initial_bits)?;
+        Ok(Self { snapshot })
+    }
+
     pub fn validate_page(&mut self, start_height: u64, blocks: &[Block]) -> Result<()> {
         if blocks.is_empty() || start_height != self.snapshot.height.saturating_add(1) {
             return Err(anyhow!("non-contiguous chain synchronization page"));
@@ -647,18 +1143,19 @@ impl SyncValidator {
 fn replay_archive(
     path: &Path,
     initial_bits: u16,
+    checkpoint: &ChainSnapshot,
     cached_snapshot: Option<&ChainSnapshot>,
 ) -> Result<(ChainSnapshot, VecDeque<Block>, Vec<u64>)> {
     let file = File::open(path).context("opening canonical block archive")?;
-    let mut snapshot = genesis_snapshot(initial_bits);
-    if cached_snapshot.is_some_and(|cached| cached.height == 0 && cached != &snapshot) {
-        return Err(anyhow!("cached genesis state does not match the chain"));
+    let mut snapshot = checkpoint.clone();
+    if checkpoint.height == 0 && checkpoint != &genesis_snapshot(initial_bits) {
+        return Err(anyhow!("invalid genesis checkpoint"));
     }
     let mut window = VecDeque::new();
     let mut offsets = Vec::new();
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    let mut index = 0usize;
+    let mut index = checkpoint.height;
     loop {
         let offset = reader
             .stream_position()
@@ -703,8 +1200,19 @@ fn replay_archive(
     Ok((snapshot, window, offsets))
 }
 
-fn replay_archive_prefix(path: &Path, initial_bits: u16, height: u64) -> Result<ChainSnapshot> {
-    let mut snapshot = genesis_snapshot(initial_bits);
+fn replay_archive_prefix(
+    path: &Path,
+    initial_bits: u16,
+    checkpoint: &ChainSnapshot,
+    height: u64,
+) -> Result<ChainSnapshot> {
+    let mut snapshot = checkpoint.clone();
+    if checkpoint.height == 0 && checkpoint != &genesis_snapshot(initial_bits) {
+        return Err(anyhow!("invalid genesis checkpoint"));
+    }
+    if height < checkpoint.height {
+        return Err(anyhow!("fork point is below the retained checkpoint"));
+    }
     if height == 0 {
         return Ok(snapshot);
     }
@@ -714,8 +1222,12 @@ fn replay_archive_prefix(path: &Path, initial_bits: u16, height: u64) -> Result<
             break;
         }
         let line = line.context("reading block archive for fork replay")?;
-        let block: Block = serde_json::from_str(&line)
-            .with_context(|| format!("invalid archived block at height {}", index + 1))?;
+        let block: Block = serde_json::from_str(&line).with_context(|| {
+            format!(
+                "invalid archived block at height {}",
+                checkpoint.height + index as u64 + 1
+            )
+        })?;
         apply_block(&mut snapshot, &block)
             .with_context(|| format!("invalid archived block at height {}", index + 1))?;
     }
@@ -749,6 +1261,60 @@ fn apply_block(snapshot: &mut ChainSnapshot, block: &Block) -> Result<()> {
     snapshot.current_hash = block.hash.clone();
     snapshot.cumulative_work = block.cumulative_work;
     snapshot.headers.push(block.header.clone());
+    if snapshot.headers.len().is_multiple_of(10) {
+        snapshot.target_zero_bits = retarget(&snapshot.headers, snapshot.target_zero_bits);
+    }
+    Ok(())
+}
+
+fn apply_header(snapshot: &mut ChainSnapshot, record: &SyncHeader) -> Result<()> {
+    let header = &record.header;
+    anyhow::ensure!(
+        header.height == snapshot.height + 1,
+        "invalid synchronized header height"
+    );
+    anyhow::ensure!(
+        header.previous_hash == snapshot.current_hash,
+        "invalid synchronized header parent"
+    );
+    anyhow::ensure!(
+        header.target_zero_bits == snapshot.target_zero_bits && header.target_zero_bits <= 127,
+        "invalid synchronized header difficulty"
+    );
+    anyhow::ensure!(
+        header.timestamp <= now()?.saturating_add(120),
+        "block timestamp is too far in the future"
+    );
+    anyhow::ensure!(
+        !snapshot
+            .headers
+            .last()
+            .is_some_and(|parent| header.timestamp < parent.timestamp),
+        "block timestamp precedes its parent"
+    );
+    anyhow::ensure!(
+        hex::decode(&header.transaction_root).is_ok_and(|bytes| bytes.len() == 32)
+            && hex::decode(&header.state_root).is_ok_and(|bytes| bytes.len() == 32),
+        "invalid synchronized header commitment"
+    );
+    validate_address(&header.miner_address)?;
+    let hash = block_hash(header)?;
+    anyhow::ensure!(
+        record.hash == hash && has_leading_zero_bits(&hash, header.target_zero_bits),
+        "invalid synchronized header proof of work"
+    );
+    let expected_work = snapshot
+        .cumulative_work
+        .checked_add(work_for(header.target_zero_bits)?)
+        .ok_or_else(|| anyhow!("cumulative work overflow"))?;
+    anyhow::ensure!(
+        record.cumulative_work == expected_work,
+        "invalid synchronized header cumulative work"
+    );
+    snapshot.height = header.height;
+    snapshot.current_hash = hash;
+    snapshot.cumulative_work = expected_work;
+    snapshot.headers.push(header.clone());
     if snapshot.headers.len().is_multiple_of(10) {
         snapshot.target_zero_bits = retarget(&snapshot.headers, snapshot.target_zero_bits);
     }
@@ -803,14 +1369,37 @@ fn append_archive_block(path: &Path, block: &Block) -> Result<u64> {
     Ok(offset)
 }
 
-fn rewrite_archive(path: &Path, fork_height: u64, branch: &[Block]) -> Result<Vec<u64>> {
+fn write_fast_sync_archive(path: &Path, blocks: &[Block]) -> Result<(Vec<u64>, VecDeque<Block>)> {
+    let mut file = File::create(path).context("creating fast-sync block archive")?;
+    let mut offsets = Vec::with_capacity(blocks.len());
+    let mut retained = VecDeque::new();
+    for block in blocks {
+        offsets.push(file.stream_position()?);
+        serde_json::to_writer(&mut file, block).context("serializing fast-sync block")?;
+        file.write_all(b"\n")
+            .context("writing fast-sync block separator")?;
+        retained.push_back(block.clone());
+    }
+    file.sync_all().context("syncing fast-sync block archive")?;
+    while retained.len() > WINDOW {
+        retained.pop_front();
+    }
+    Ok((offsets, retained))
+}
+
+fn rewrite_archive(
+    path: &Path,
+    base_height: u64,
+    fork_height: u64,
+    branch: &[Block],
+) -> Result<Vec<u64>> {
     let temp_path = path.with_extension("jsonl.tmp");
     let input = File::open(path).context("opening block archive for reorganization")?;
     let mut output = File::create(&temp_path).context("creating reorganized block archive")?;
-    let mut copied_height = 0;
+    let mut copied_height = base_height;
     let mut block_offsets = Vec::new();
     for (index, line) in BufReader::new(input).lines().enumerate() {
-        let height = index as u64 + 1;
+        let height = base_height + index as u64 + 1;
         if height > fork_height {
             break;
         }
@@ -829,6 +1418,7 @@ fn rewrite_archive(path: &Path, fork_height: u64, branch: &[Block]) -> Result<Ve
             "archive does not contain the requested fork height {fork_height}"
         ));
     }
+
     for block in branch {
         block_offsets.push(output.stream_position()?);
         serde_json::to_writer(&mut output, block)
@@ -844,6 +1434,18 @@ fn rewrite_archive(path: &Path, fork_height: u64, branch: &[Block]) -> Result<Ve
     Ok(block_offsets)
 }
 
+fn rewrite_archive_suffix(path: &Path, start_offset: u64) -> Result<()> {
+    let temp_path = path.with_extension("jsonl.tmp");
+    let mut input = File::open(path).context("opening block archive for pruning")?;
+    input.seek(SeekFrom::Start(start_offset))?;
+    let mut output = File::create(&temp_path).context("creating pruned block archive")?;
+    std::io::copy(&mut input, &mut output).context("copying retained block archive")?;
+    output.sync_all().context("syncing pruned block archive")?;
+    fs::rename(&temp_path, path).context("installing pruned block archive")?;
+    Ok(())
+}
+
+#[cfg(test)]
 fn common_prefix_height(left_path: &Path, right_path: &Path) -> Result<u64> {
     let mut left = BufReader::new(File::open(left_path)?);
     let mut right = BufReader::new(File::open(right_path)?);
@@ -1359,7 +1961,8 @@ mod tests {
         assert_eq!(exported[0].header.height, 2);
 
         let mut fork_snapshot =
-            replay_archive_prefix(&directory.join("blocks.jsonl"), 1, 1).unwrap();
+            replay_archive_prefix(&directory.join("blocks.jsonl"), 1, &genesis_snapshot(1), 1)
+                .unwrap();
         let fork: Vec<_> = (0..2)
             .map(|_| mine_branch_block(&mut fork_snapshot, &fork_miner.address))
             .collect();
@@ -1395,6 +1998,92 @@ mod tests {
         assert_eq!(validator.tip(), (0, 0));
         validator.validate_page(1, &[first]).unwrap();
         assert_eq!(validator.tip(), (1, 2));
+    }
+
+    #[test]
+    fn default_pruning_advances_a_verified_checkpoint_and_reopens() {
+        let directory = std::env::temp_dir().join(format!(
+            "orion-prune-{}-{}",
+            std::process::id(),
+            now().unwrap()
+        ));
+        let chain = Blockchain::open_with_initial_bits(&directory, 1).unwrap();
+        let miner = format!("orn1{}", "f".repeat(64));
+        let mut mining_snapshot = genesis_snapshot(1);
+        for _ in 0..101 {
+            let block = mine_branch_block(&mut mining_snapshot, &miner);
+            chain.accept_block(block).unwrap();
+        }
+        assert_eq!(chain.snapshot().height, 101);
+        assert_eq!(
+            fs::read_to_string(directory.join("blocks.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            PRUNE_WINDOW
+        );
+        let checkpoint: PersistedState =
+            serde_json::from_slice(&fs::read(directory.join("checkpoint.json")).unwrap()).unwrap();
+        assert_eq!(checkpoint.snapshot.height, 1);
+        drop(chain);
+
+        let reopened = Blockchain::open_with_initial_bits(&directory, 1).unwrap();
+        assert_eq!(reopened.snapshot().height, 101);
+        assert_eq!(
+            reopened.snapshot().cumulative_work,
+            mining_snapshot.cumulative_work
+        );
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn fast_sync_rejects_a_snapshot_that_disagrees_with_its_header_root() {
+        let directory = std::env::temp_dir().join(format!(
+            "orion-fast-sync-{}-{}",
+            std::process::id(),
+            now().unwrap()
+        ));
+        let chain = Blockchain::open_with_initial_bits(&directory, 1).unwrap();
+        let miner = format!("orn1{}", "f".repeat(64));
+        let mut remote = genesis_snapshot(1);
+        let mut anchor_accounts = BTreeMap::new();
+        let mut blocks = Vec::new();
+        for _ in 0..51 {
+            let block = mine_branch_block(&mut remote, &miner);
+            if block.header.height == 1 {
+                anchor_accounts = remote.accounts.clone();
+            }
+            blocks.push(block);
+        }
+        let mut work = 0u128;
+        let headers: Vec<_> = remote
+            .headers
+            .iter()
+            .map(|header| {
+                work += work_for(header.target_zero_bits).unwrap();
+                SyncHeader {
+                    header: header.clone(),
+                    hash: block_hash(header).unwrap(),
+                    cumulative_work: work,
+                }
+            })
+            .collect();
+        let account = anchor_accounts.get_mut(&miner).unwrap();
+        account.balance += 1;
+        assert!(chain
+            .install_fast_sync(
+                &headers,
+                1,
+                anchor_accounts,
+                &blocks[1..],
+                remote.height,
+                remote.cumulative_work,
+            )
+            .is_err());
+        assert_eq!(chain.snapshot().height, 0);
+        drop(chain);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

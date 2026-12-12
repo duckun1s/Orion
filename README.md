@@ -2,7 +2,7 @@
 
 Orion est un prototype Rust d’une chaîne à comptes avec signatures
 post-quantiques ML-DSA-65, preuve de travail BLAKE3, API REST et propagation
-gossip iroh avec synchronisation unicast des blocs depuis genesis.
+gossip iroh avec synchronisation rapide par en-têtes et snapshot d’état.
 **Ce logiciel n’est pas un mainnet audité : n’y envoyez pas de fonds réels.**
 Le protocole V3 reste expérimental; gouvernance et engagements d’état ne sont
 pas finalisés.
@@ -12,13 +12,26 @@ pas finalisés.
 V3 introduit un nouvel identifiant de chaîne et des engagements d’état
 `state_root` dans chaque en-tête, calculés sur les comptes après transactions
 et récompense du mineur. Les données V1/V2 ne sont pas migrées : sauvegardez-les
-séparément puis utilisez un nouveau répertoire de données. Les blocs canoniques
-sont archivés dans `blocks.jsonl` et rejoués depuis genesis au démarrage; les
-50 blocs récents restent dans `blocks_window.json`. La synchronisation demande
-et valide l’archive complète par pages bornées depuis un pair connu; le
-`state.json` du pair n’est jamais considéré comme une preuve. La validation
-rejoue donc toute la chaîne et peut prendre longtemps. L’archive croît sans
-limite: la fenêtre de 50 blocs ne constitue pas un système d’élagage.
+séparément puis utilisez un nouveau répertoire de données.
+
+Un nœud neuf valide d’abord les en-têtes depuis genesis (liens, preuve de
+travail, difficulté et travail cumulé), télécharge ensuite le snapshot de la
+hauteur `max(0, pointe - 50)`, vérifie localement son `state_root`, puis récupère
+et exécute uniquement les 50 derniers blocs complets. Les nœuds non-archive
+conservent automatiquement au plus 100 blocs complets dans `blocks.jsonl`, un
+checkpoint d’état dans `checkpoint.json`, l’état courant dans `state.json` et
+les en-têtes légers nécessaires à la validation.
+
+**Limite de confiance du fast sync :** la racine lie le snapshot à l’en-tête,
+mais un nœud qui n’a pas les anciens corps de blocs ne peut pas rejouer ni
+prouver indépendamment toutes les anciennes transitions d’état. La synchronisation
+ne constitue donc pas une preuve d’exécution historique ni un audit du consensus.
+Le protocole V3 reste expérimental; n’y envoyez pas de fonds réels.
+
+`--archive` désactive l’élagage et conserve tout `blocks.jsonl` depuis genesis.
+Activez-le dès le premier lancement : un historique déjà élagué ne peut pas
+être reconstitué localement. Un nœud archive doit synchroniser depuis un pair
+qui possède l’historique complet.
 
 ## Compilation et démarrage
 
@@ -32,9 +45,10 @@ cargo build --release
 ```
 
 Le nœud crée `wallet.json` chiffré à côté de l’exécutable, affiche l’adresse,
-utilise `orion-data/` pour la chaîne et démarre le minage par défaut. Au premier
-lancement, définissez `ORION_WALLET_PASS` ou saisissez un mot de passe à
-l’invite. Un mot de passe vide (Entrée) conserve le démarrage sans saisie, mais
+utilise `orion-data/` pour la chaîne, élague les blocs par défaut et démarre le
+minage. Pour conserver volontairement toute l’histoire, lancez-le avec
+`--archive`. Au premier lancement, définissez `ORION_WALLET_PASS` ou saisissez
+un mot de passe à l’invite. Un mot de passe vide (Entrée) conserve le démarrage sans saisie, mais
 ne protège pas réellement le wallet contre une personne ayant accès au fichier.
 La clé est dérivée avec Argon2id puis BLAKE3 et le fichier est authentifié et
 chiffré avec AES-256-GCM. Le mot de passe choisi doit être fourni à chaque
