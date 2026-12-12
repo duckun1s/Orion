@@ -46,6 +46,7 @@ struct Work {
 struct TestNode {
     child: Child,
     api: SocketAddr,
+    api_token: String,
     log_path: PathBuf,
 }
 
@@ -77,10 +78,15 @@ impl TestNode {
         if let Some(peer) = peer {
             command.arg("--peer").arg(peer);
         }
-        let child = command.spawn().unwrap();
+        let mut child = command.spawn().unwrap();
+        let token_path = data_dir.join("api.token");
+        wait_until(Duration::from_secs(20), "API token creation", || {
+            child.try_wait().unwrap().is_none() && token_path.is_file()
+        });
         let mut node = Self {
             child,
             api,
+            api_token: fs::read_to_string(token_path).unwrap(),
             log_path,
         };
         node.wait_ready();
@@ -113,7 +119,7 @@ impl TestNode {
     }
 
     fn status(&self) -> serde_json::Value {
-        http_json(self.api, "GET", "/status", None)
+        http_json(self.api, "GET", "/status", None, None)
     }
 
     fn mine_one_block(&self) {
@@ -122,6 +128,7 @@ impl TestNode {
             "GET",
             &format!("/work?miner_address={MINER}"),
             None,
+            Some(&self.api_token),
         ))
         .unwrap();
         let mut header = work.header;
@@ -137,6 +144,7 @@ impl TestNode {
             "POST",
             "/work/submit",
             Some(body.to_string().as_bytes()),
+            Some(&self.api_token),
         );
         assert_eq!(response["header"]["height"].as_u64(), Some(header.height));
     }
@@ -168,27 +176,46 @@ fn http_json(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+    api_token: Option<&str>,
 ) -> serde_json::Value {
+    let (status, content) = http_response(address, method, path, body, api_token);
+    assert_eq!(status, 200, "unexpected API status: {content}");
+    serde_json::from_str(&content).unwrap()
+}
+
+fn http_response(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    api_token: Option<&str>,
+) -> (u16, String) {
     let body = body.unwrap_or_default();
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let authorization = api_token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-        body.len()
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{authorization}\r\n",
+        body.len(),
     )
     .unwrap();
     stream.write_all(body).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (headers, content) = response.split_once("\r\n\r\n").unwrap();
-    assert!(
-        headers.starts_with("HTTP/1.1 200"),
-        "unexpected API response: {response}"
-    );
-    serde_json::from_str(content).unwrap()
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, content.to_owned())
 }
 
 fn leading_zero_bits(hash: &[u8], bits: u16) -> bool {
@@ -491,6 +518,83 @@ fn fast_sync_uses_a_verified_snapshot_and_only_recent_blocks() {
             .count(),
         51
     );
+}
+
+#[test]
+fn sensitive_api_routes_require_a_token_and_new_wallet_returns_only_address() {
+    let workspace = TempWorkspace(temp_workspace());
+    let node = TestNode::start(&workspace, "api-security", None);
+
+    assert_eq!(http_response(node.api, "GET", "/work", None, None).0, 401);
+    assert_eq!(
+        http_response(node.api, "POST", "/wallet/new", Some(b"{}"), None).0,
+        401
+    );
+    assert_eq!(http_response(node.api, "GET", "/status", None, None).0, 200);
+    assert_eq!(
+        fs::read_to_string(workspace.join("api-security-data/api.token")).unwrap(),
+        node.api_token
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(workspace.join("api-security-data/api.token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let created: serde_json::Value = serde_json::from_str(
+        &http_response(
+            node.api,
+            "POST",
+            "/wallet/new",
+            Some(b"{}"),
+            Some(&node.api_token),
+        )
+        .1,
+    )
+    .unwrap();
+    assert_eq!(created.as_object().unwrap().len(), 1);
+    assert!(created.as_object().unwrap().contains_key("address"));
+    let address = created["address"].as_str().unwrap();
+    assert!(address.starts_with("orn1"));
+    let wallet_path = workspace
+        .join("api-security-data/wallets")
+        .join(format!("{address}.json"));
+    let encrypted_wallet = fs::read_to_string(&wallet_path).unwrap();
+    assert!(encrypted_wallet.contains("\"ciphertext\""));
+    assert!(!encrypted_wallet.contains("secret_key"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(wallet_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn noninteractive_wallet_startup_rejects_an_empty_password_by_default() {
+    let workspace = TempWorkspace(temp_workspace());
+    let result = Command::new(env!("CARGO_BIN_EXE_orion-node"))
+        .arg("--no-mine")
+        .arg("--threads")
+        .arg("0")
+        .arg("--data-dir")
+        .arg(workspace.join("password-data"))
+        .arg("--wallet-path")
+        .arg(workspace.join("password-wallet.json"))
+        .env_remove("ORION_WALLET_PASS")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--insecure-empty-pass"));
+    assert!(!workspace.join("password-wallet.json").exists());
 }
 
 #[tokio::test]

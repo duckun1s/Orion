@@ -47,6 +47,11 @@ struct Args {
     wallet_path: Option<PathBuf>,
     #[arg(long, help = "Retain the complete block history from genesis")]
     archive: bool,
+    #[arg(
+        long,
+        help = "Allow an empty wallet password (unsafe; for automated tests only)"
+    )]
+    insecure_empty_pass: bool,
 }
 
 fn default_api_address() -> SocketAddr {
@@ -66,10 +71,12 @@ async fn main() -> Result<()> {
             .context("executable has no parent directory")?
             .join("wallet.json"),
     );
-    let wallet = crypto::load_or_create_wallet(&wallet_path)?;
+    let (wallet, wallet_password) =
+        crypto::load_or_create_wallet(&wallet_path, args.insecure_empty_pass)?;
     println!("Wallet: {}", wallet.address);
 
     let chain = Arc::new(open_blockchain(&args.data_dir, args.archive)?);
+    let api_token = api::create_api_token(&args.data_dir)?;
     let net = network::start(
         chain.clone(),
         &args.data_dir,
@@ -103,6 +110,10 @@ async fn main() -> Result<()> {
         network: net.clone(),
         miner: miner.clone(),
         wallet,
+        wallet_directory: args.data_dir.join("wallets"),
+        wallet_password: Arc::new(wallet_password),
+        insecure_empty_pass: args.insecure_empty_pass,
+        api_token: Arc::new(api_token),
     };
     let mut api = tokio::spawn(api::serve(state, args.api_address));
     let outcome = tokio::select! {

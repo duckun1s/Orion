@@ -8,7 +8,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use pqcrypto_mldsa::mldsa65;
 use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _, SecretKey as _};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::IsTerminal, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::{IsTerminal, Write},
+    path::Path,
+};
 
 const WALLET_VERSION: u8 = 1;
 const SALT_LEN: usize = 32;
@@ -64,30 +68,60 @@ pub fn verify(public_key: &str, message: &[u8], signature: &str) -> Result<()> {
         .map_err(|e| anyhow!("invalid ML-DSA-65 signature: {e}"))
 }
 
-pub fn load_or_create_wallet(path: &Path) -> Result<Wallet> {
+pub fn load_or_create_wallet(path: &Path, insecure_empty_pass: bool) -> Result<(Wallet, String)> {
     let password = match std::env::var("ORION_WALLET_PASS") {
         Ok(password) => password,
+        Err(std::env::VarError::NotPresent) if insecure_empty_pass => String::new(),
         Err(std::env::VarError::NotPresent) if std::io::stdin().is_terminal() => {
-            rpassword::prompt_password(
-                "Wallet password (press Enter for unprotected auto-unlock): ",
-            )
-            .context("reading wallet password")?
+            rpassword::prompt_password("Wallet password: ").context("reading wallet password")?
         }
-        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotPresent) => {
+            return Err(anyhow!(
+                "set ORION_WALLET_PASS or run in a terminal; --insecure-empty-pass is unsafe"
+            ));
+        }
         Err(error) => return Err(error).context("reading ORION_WALLET_PASS"),
     };
+    ensure_wallet_password(&password, insecure_empty_pass)?;
     if path.exists() {
         let bytes = fs::read(path).context("reading wallet file")?;
         if let Ok(encrypted) = serde_json::from_slice::<EncryptedWallet>(&bytes) {
-            return decrypt_wallet(&encrypted, &password);
+            return Ok((decrypt_wallet(&encrypted, &password)?, password));
         }
         let wallet: Wallet =
             serde_json::from_slice(&bytes).context("invalid legacy wallet file")?;
         save_encrypted_wallet(path, &wallet, &password)?;
-        return Ok(wallet);
+        return Ok((wallet, password));
     }
     let wallet = new_wallet();
     save_encrypted_wallet(path, &wallet, &password)?;
+    Ok((wallet, password))
+}
+
+fn ensure_wallet_password(password: &str, insecure_empty_pass: bool) -> Result<()> {
+    if password.is_empty() && !insecure_empty_pass {
+        return Err(anyhow!(
+            "wallet password must not be empty; set ORION_WALLET_PASS or use a non-empty terminal password"
+        ));
+    }
+    Ok(())
+}
+
+pub fn create_encrypted_wallet(
+    directory: &Path,
+    password: &str,
+    insecure_empty_pass: bool,
+) -> Result<Wallet> {
+    ensure_wallet_password(password, insecure_empty_pass)?;
+    fs::create_dir_all(directory).context("creating wallet directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    }
+    let wallet = new_wallet();
+    let path = directory.join(format!("{}.json", wallet.address));
+    save_encrypted_wallet(&path, &wallet, password)?;
     Ok(wallet)
 }
 
@@ -110,14 +144,36 @@ fn save_encrypted_wallet(path: &Path, wallet: &Wallet, password: &str) -> Result
         nonce: STANDARD.encode(nonce),
         ciphertext: STANDARD.encode(ciphertext),
     };
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, serde_json::to_vec_pretty(&encrypted)?)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("wallet path has no file name"))?
+        .to_string_lossy();
+    let temp = path.with_file_name(format!(".{file_name}-{}.tmp", hex::encode(nonce)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .context("creating encrypted wallet temporary file")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    fs::rename(&temp, path)?;
+    let write_result = (|| {
+        file.write_all(&serde_json::to_vec_pretty(&encrypted)?)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        fs::rename(&temp, path)?;
+        Ok::<_, anyhow::Error>(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result?;
     Ok(())
 }
 
@@ -194,6 +250,13 @@ mod tests {
             wallet.address
         );
         assert!(decrypt_wallet(&encrypted, "wrong passphrase").is_err());
+    }
+
+    #[test]
+    fn empty_password_requires_explicit_opt_in() {
+        assert!(ensure_wallet_password("", false).is_err());
+        assert!(ensure_wallet_password("", true).is_ok());
+        assert!(ensure_wallet_password("non-empty", false).is_ok());
     }
 
     #[test]

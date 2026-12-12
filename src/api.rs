@@ -4,15 +4,19 @@ use crate::{
     network::Network,
 };
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{Path, Query, Request, State},
+    http::{header::AUTHORIZATION, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::{self, OpenOptions},
+    io::Write,
     net::SocketAddr,
+    path::Path as FsPath,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -32,6 +36,10 @@ pub struct AppState {
     pub network: Network,
     pub miner: MinerStatus,
     pub wallet: Wallet,
+    pub wallet_directory: std::path::PathBuf,
+    pub wallet_password: Arc<String>,
+    pub insecure_empty_pass: bool,
+    pub api_token: Arc<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,10 +82,52 @@ struct StatusResponse {
     hashrate: u64,
 }
 
+#[derive(Serialize)]
+struct WalletCreatedResponse {
+    address: String,
+}
+
+pub fn create_api_token(data_dir: &FsPath) -> anyhow::Result<String> {
+    fs::create_dir_all(data_dir)?;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let token = hex::encode(random);
+    let mut temporary_id = [0u8; 8];
+    getrandom::fill(&mut temporary_id).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let temporary_path = data_dir.join(format!(".api-token-{}.tmp", hex::encode(temporary_id)));
+    let token_path = data_dir.join("api.token");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let write_result = (|| {
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        if token_path.exists() {
+            fs::remove_file(&token_path)?;
+        }
+        fs::rename(&temporary_path, token_path)?;
+        Ok::<_, anyhow::Error>(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(temporary_path);
+    }
+    write_result?;
+    Ok(token)
+}
+
 pub async fn serve(state: AppState, address: SocketAddr) -> anyhow::Result<()> {
     if !address.ip().is_loopback() {
         anyhow::bail!("the Orion API may only bind to a loopback address");
     }
+    let api_token = state.api_token.clone();
     let app = Router::new()
         .route("/wallet/new", post(create_wallet))
         .route("/balance/{address}", get(balance))
@@ -89,6 +139,10 @@ pub async fn serve(state: AppState, address: SocketAddr) -> anyhow::Result<()> {
         .route("/work/submit", post(submit_work))
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(1_048_576))
+        .layer(middleware::from_fn_with_state(
+            api_token,
+            require_bearer_token,
+        ))
         .layer(TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Orion API listening on http://{address}");
@@ -96,8 +150,56 @@ pub async fn serve(state: AppState, address: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn create_wallet() -> Json<Wallet> {
-    Json(crypto::new_wallet())
+async fn require_bearer_token(
+    State(expected): State<Arc<String>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let public_read = request.method() == Method::GET
+        && (matches!(request.uri().path(), "/status" | "/peers" | "/feed")
+            || request.uri().path().starts_with("/balance/"));
+    let authorized = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("Bearer") && token_matches(token, expected.as_str())
+        });
+    if public_read || authorized {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Bearer token required" })),
+        )
+            .into_response()
+    }
+}
+
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let provided = provided.as_bytes();
+    let expected = expected.as_bytes();
+    provided.len() == expected.len()
+        && provided
+            .iter()
+            .zip(expected)
+            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+            == 0
+}
+
+async fn create_wallet(
+    State(state): State<AppState>,
+) -> Result<Json<WalletCreatedResponse>, ApiError> {
+    let wallet = crypto::create_encrypted_wallet(
+        &state.wallet_directory,
+        &state.wallet_password,
+        state.insecure_empty_pass,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(WalletCreatedResponse {
+        address: wallet.address,
+    }))
 }
 
 async fn balance(

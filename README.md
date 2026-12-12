@@ -40,6 +40,8 @@ natif).
 
 ```sh
 cargo test
+cargo clippy --all-targets -- -D warnings
+node --test tests/orion-sdk.test.js
 cargo build --release
 ./target/release/orion-node --threads 1
 ```
@@ -48,13 +50,15 @@ Le nœud crée `wallet.json` chiffré à côté de l’exécutable, affiche l’
 utilise `orion-data/` pour la chaîne, élague les blocs par défaut et démarre le
 minage. Pour conserver volontairement toute l’histoire, lancez-le avec
 `--archive`. Au premier lancement, définissez `ORION_WALLET_PASS` ou saisissez
-un mot de passe à l’invite. Un mot de passe vide (Entrée) conserve le démarrage sans saisie, mais
-ne protège pas réellement le wallet contre une personne ayant accès au fichier.
-La clé est dérivée avec Argon2id puis BLAKE3 et le fichier est authentifié et
-chiffré avec AES-256-GCM. Le mot de passe choisi doit être fourni à chaque
-lancement. En l’absence de terminal interactif, le nœud utilise le mode vide;
-définissez `ORION_WALLET_PASS` pour déverrouiller un wallet protégé. L’API est
-strictement limitée à `127.0.0.1:8080`. `--no-mine` désactive le minage;
+un mot de passe non vide à l’invite. En mode non interactif, la variable
+d’environnement est obligatoire. Le mot de passe est exigé à chaque lancement;
+il dérive une clé via Argon2id puis BLAKE3 pour chiffrer le wallet avec
+AES-256-GCM. `--insecure-empty-pass` autorise explicitement un mot de passe vide
+et n’est prévu que pour les tests automatisés; ne l’utilisez pas pour un wallet
+contenant des fonds. L’API est strictement limitée à `127.0.0.1:8080`. Un jeton
+Bearer aléatoire est renouvelé au démarrage et écrit dans
+`orion-data/api.token` avec les permissions du fichier restreintes (0600 sous
+Unix). `--no-mine` désactive le minage;
 `--threads N` définit le nombre de workers. Le NodeID iroh est stable et sa clé
 est conservée dans `orion-data/node-secret.key`. `--wallet-path` permet de
 choisir un fichier wallet distinct pour chaque instance.
@@ -120,13 +124,21 @@ L’exécutable est `target/x86_64-pc-windows-gnu/release/orion-node.exe`.
 
 ## API locale
 
-- `POST /wallet/new`
-- `GET /balance/:address`
-- `POST /transaction/send` — signe avec le wallet chargé par ce nœud. JSON :
+- Lecture publique : `GET /status`, `GET /balance/:address`, `GET /peers`,
+  `GET /feed`.
+- Bearer requis : `POST /wallet/new`, `POST /transaction/send`,
+  `GET /work?miner_address=orn1...` et `POST /work/submit`.
+- `POST /wallet/new` chiffre un nouveau wallet dans
+  `orion-data/wallets/<adresse>.json` avec le mot de passe du nœud et renvoie
+  uniquement `{ "address": "orn1..." }`.
+- `POST /transaction/send` signe avec le wallet chargé par ce nœud. JSON :
   `recipient`, `amount_orn` (chaîne décimale, 6 chiffres max), `memo`.
-- `GET /status`, `GET /peers`, `GET /feed`
-- `GET /work?miner_address=orn1...`
 - `POST /work/submit` — JSON : `job_id`, `miner_address`, `nonce`, `timestamp`.
+
+Toutes les routes sensibles exigent `Authorization: Bearer <token>`. Le jeton
+se lit localement dans `orion-data/api.token`; il n’est pas écrit dans les logs.
+Il change à chaque démarrage. L’API refuse les connexions qui ne sont pas
+loopback; ne partagez pas le jeton et protégez l’accès à votre compte système.
 
 Exemple d’envoi :
 
@@ -138,11 +150,9 @@ Exemple d’envoi :
 }
 ```
 
-L’API de transaction ne reçoit plus de clé secrète : elle signe avec le wallet
-déverrouillé au démarrage. L’API demeure sans authentification et ne doit être
-accessible qu’à l’utilisateur local. `POST /wallet/new` renvoie une nouvelle
-clé privée en réponse : ne l’utilisez pas depuis une page ou un client non
-fiable et protégez immédiatement le résultat.
+L’API de transaction ne reçoit pas de clé secrète : elle signe avec le wallet
+déverrouillé au démarrage. La clé privée d’un wallet créé via l’API n’est jamais
+renvoyée dans la réponse HTTP; le fichier chiffré reste sur le disque local.
 
 ## SDK JavaScript
 
@@ -150,12 +160,16 @@ fiable et protégez immédiatement le résultat.
 
 ```js
 const createOrionSDK = require("./orion-sdk.js");
-const orion = createOrionSDK();
+const fs = require("node:fs");
+const apiToken = fs.readFileSync("orion-data/api.token", "utf8");
+const orion = createOrionSDK({ apiToken });
 const status = await orion.getStatus();
 const balance = await orion.getBalance("orn1...");
 ```
 
-Le SDK appelle l’API locale : `createWallet()`, `getBalance(address)`,
+On peut aussi fournir `baseUrl` pour une autre adresse loopback. Le SDK appelle
+l’API locale : `createWallet()` (résultat `{ address }` uniquement),
+`getBalance(address)`,
 `sendTransaction(data)`, `getStatus()`, `getLivePeers()`, `getLiveFeed()`,
 `getWork(minerAddress)` et `submitWork(data)`. Il ne signe pas localement :
 `sendTransaction` transmet `recipient`, `amount_orn` et `memo`; le nœud utilise
@@ -164,16 +178,14 @@ son wallet local déverrouillé.
 ## Limites importantes
 
 La synchronisation P2P, le choix de branche par travail cumulé et la reprise
-après réorganisation sont expérimentaux et n’ont pas subi de tests multi-nœuds
-ou d’audit indépendant. Il n’existe ni snapshot avec preuve d’état, ni
-découverte globale garantie : la découverte Mainline et le hole punching
-peuvent échouer selon le réseau et la disponibilité des pairs publics
-d’amorçage; mDNS ne couvre que le LAN. `peers.json` et le gossip ne garantissent
-pas la disponibilité ou la convergence. Le wallet accepte un mot de passe vide si l’utilisateur appuie
-sur Entrée; ce mode n’est pas sûr pour des fonds réels. L’API n’a pas
-d’authentification et `/wallet/new` renvoie une nouvelle clé privée. Une
-compilation réussie ne certifie pas la sécurité du consensus ni l’aptitude à
-recevoir des fonds. Voir
+après réorganisation restent expérimentaux et n’ont pas subi d’audit
+indépendant. Le fast sync vérifie le `state_root` du snapshot contre l’en-tête,
+mais ne prouve pas l’exécution des anciennes transactions. La découverte
+Mainline et le hole punching peuvent échouer selon le réseau et la disponibilité
+des pairs publics d’amorçage; mDNS ne couvre que le LAN. `peers.json` et le
+gossip ne garantissent ni disponibilité ni convergence. Une compilation ou des
+tests réussis ne certifient pas la sécurité du consensus ni l’aptitude à
+recevoir des fonds réels. Consultez [LEGAL.md](LEGAL.md) et
 [la conception et les critères de lancement](docs/production-architecture.md).
 
 Les limites de débit et bannissements sont volatils et conservés uniquement en

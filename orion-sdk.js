@@ -1,8 +1,14 @@
-const createOrionSDK = (base = "http://127.0.0.1:8080") => {
+const createOrionSDK = (configuration = {}) => {
+  const options = typeof configuration === "string"
+    ? { baseUrl: configuration }
+    : configuration || {};
+  const { baseUrl = "http://127.0.0.1:8080", apiToken } = options;
   const request = async (path, options = {}) => {
-    const response = await fetch(`${base}${path}`, {
+    const headers = { "content-type": "application/json", ...options.headers };
+    if (apiToken) headers.Authorization = `Bearer ${apiToken}`;
+    const response = await fetch(`${baseUrl}${path}`, {
       ...options,
-      headers: { "content-type": "application/json", ...options.headers },
+      headers,
     });
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
