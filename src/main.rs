@@ -126,7 +126,7 @@ fn start_mining(
         tokio::task::spawn_blocking(move || {
             let mut nonce = worker_id as u64;
             while running.load(Ordering::Relaxed) {
-                let work = match chain.work() {
+                let work = match chain.work(&miner_address) {
                     Ok(work) => work,
                     Err(error) => {
                         eprintln!("Mining work error: {error:#}");
@@ -135,7 +135,6 @@ fn start_mining(
                     }
                 };
                 let mut header = work.header.clone();
-                header.miner_address = miner_address.clone();
                 let mut found = None;
                 let mut hashes = 0u64;
                 for _ in 0..50_000 {

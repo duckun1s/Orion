@@ -22,7 +22,7 @@ use std::{
 
 const MDNS_SERVICE_TYPE: &str = "_orion._udp.local.";
 const SYNC_ALPN: &[u8] = b"/orion/sync/2";
-const CHAIN_ID: &str = "ORION-EXPERIMENTAL-V2";
+const CHAIN_ID: &str = "ORION-EXPERIMENTAL-V3";
 const MINER: &str = "orn1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -30,6 +30,7 @@ struct Header {
     height: u64,
     previous_hash: String,
     transaction_root: String,
+    state_root: String,
     timestamp: u64,
     target_zero_bits: u16,
     miner_address: String,
@@ -115,29 +116,15 @@ impl TestNode {
     }
 
     fn mine_one_block(&self) {
-        let work: Work = serde_json::from_value(http_json(self.api, "GET", "/work", None)).unwrap();
+        let work: Work = serde_json::from_value(http_json(
+            self.api,
+            "GET",
+            &format!("/work?miner_address={MINER}"),
+            None,
+        ))
+        .unwrap();
         let mut header = work.header;
-        header.miner_address = MINER.to_owned();
-        header.nonce = 0;
-        let mut encoded_header = serde_json::to_vec(&header).unwrap();
-        let nonce_suffix = b",\"nonce\":0}";
-        assert!(encoded_header.ends_with(nonce_suffix));
-        encoded_header.truncate(encoded_header.len() - 1);
-        let nonce_offset = encoded_header.len() - 1;
-        encoded_header.truncate(nonce_offset);
-        let nonce = (0..u64::MAX)
-            .find(|nonce| {
-                let mut decimal = [0u8; 20];
-                let decimal_range = decimal_u64(*nonce, &mut decimal);
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(b"ORION-BLOCK-V2\0");
-                hasher.update(&encoded_header);
-                hasher.update(&decimal[decimal_range]);
-                hasher.update(b"}");
-                leading_zero_bits(hasher.finalize().as_bytes(), header.target_zero_bits)
-            })
-            .expect("expected to find proof of work");
-        header.nonce = nonce;
+        let (nonce, _) = mine_header(&mut header);
         let body = serde_json::json!({
             "job_id": work.job_id,
             "miner_address": MINER,
@@ -220,6 +207,34 @@ fn decimal_u64(value: u64, buffer: &mut [u8; 20]) -> std::ops::Range<usize> {
             return index..buffer.len();
         }
     }
+}
+
+fn mine_header(header: &mut Header) -> (u64, String) {
+    header.nonce = 0;
+    let mut encoded_header = serde_json::to_vec(header).unwrap();
+    let nonce_suffix = b",\"nonce\":0}";
+    assert!(encoded_header.ends_with(nonce_suffix));
+    encoded_header.truncate(encoded_header.len() - 1);
+    let nonce_offset = encoded_header.len() - 1;
+    encoded_header.truncate(nonce_offset);
+    (0..u64::MAX)
+        .find_map(|nonce| {
+            let mut decimal = [0u8; 20];
+            let decimal_range = decimal_u64(nonce, &mut decimal);
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"ORION-BLOCK-V3\0");
+            hasher.update(&encoded_header);
+            hasher.update(&decimal[decimal_range]);
+            hasher.update(b"}");
+            let hash = hasher.finalize();
+            if leading_zero_bits(hash.as_bytes(), header.target_zero_bits) {
+                header.nonce = nonce;
+                Some((nonce, hex::encode(hash.as_bytes())))
+            } else {
+                None
+            }
+        })
+        .expect("expected to find proof of work")
 }
 
 fn wait_until(timeout: Duration, label: &str, mut predicate: impl FnMut() -> bool) {
@@ -328,19 +343,25 @@ impl FakePeer {
         mdns.register(service).unwrap();
 
         let mut tx_root = blake3::Hasher::new();
-        tx_root.update(b"ORION-TX-ROOT-V2\0");
+        tx_root.update(b"ORION-TX-ROOT-V3\0");
+        let mut invalid_header = Header {
+            height: 1,
+            previous_hash: hex::encode(blake3::hash(CHAIN_ID.as_bytes()).as_bytes()),
+            transaction_root: hex::encode(tx_root.finalize().as_bytes()),
+            state_root: "00".repeat(32),
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            target_zero_bits: 22,
+            miner_address: MINER.to_owned(),
+            nonce: 0,
+        };
+        let (_, invalid_hash) = mine_header(&mut invalid_header);
         let invalid_block = serde_json::json!({
-            "header": {
-                "height": 1,
-                "previous_hash": hex::encode(blake3::hash(CHAIN_ID.as_bytes()).as_bytes()),
-                "transaction_root": hex::encode(tx_root.finalize().as_bytes()),
-                "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-                "target_zero_bits": 22,
-                "miner_address": MINER,
-                "nonce": 0
-            },
+            "header": invalid_header,
             "transactions": [],
-            "hash": "00".repeat(32),
+            "hash": invalid_hash,
             "cumulative_work": 1u64 << 22
         });
         let response = serde_json::json!({
@@ -422,9 +443,7 @@ fn fork_syncs_peer_to_peer_and_invalid_remote_chain_is_rejected() {
     thread::sleep(Duration::from_millis(500));
     assert_eq!(invalid.status()["height"].as_u64(), Some(0));
     assert_eq!(invalid.status()["cumulative_work"].as_u64(), Some(0));
-    assert!(invalid
-        .log_contents()
-        .contains("invalid synchronized block"));
+    assert!(invalid.log_contents().contains("invalid block state root"));
     drop(invalid);
     drop(fake_peer);
 }

@@ -2,15 +2,17 @@
 
 ## Status and scope
 
-The repository contains an experimental V2 implementation, not a protocol
-specification or a production-ready implementation. V2 has a new chain ID and
-hash domains, rejects old V1 state, archives blocks locally, and replays that
-archive at startup. It tracks cumulative work and can reorganize a supplied
-branch that connects within its retained 50-block window. It now has an
+The repository contains an experimental V3 implementation, not a protocol
+specification or a production-ready implementation. V3 has a new chain ID and
+hash domains, rejects old V1/V2 state, archives blocks locally, and replays
+that archive at startup. Each block commits to the deterministic account state
+after transactions and miner reward; nodes verify the commitment while
+executing the block. It tracks cumulative work and can reorganize a supplied
+branch that connects within its retained 50-block window. It also has an
 experimental Iroh unicast synchronization protocol that downloads and
-validates the full archive from genesis, mDNS-based LAN peer discovery, and
-peer-to-peer multi-process integration tests. It does not implement
-state-root proofs or independent wallet signing. Wallet encryption uses
+validates the full archive from genesis, mDNS and Mainline DHT peer discovery,
+and peer-to-peer multi-process integration tests. State roots are commitments,
+not Merkle proofs for partial state verification. Wallet encryption uses
 AES-GCM with a key derived using Argon2id and BLAKE3. No mainnet should launch
 until the consensus rules are frozen, independent implementations pass shared
 test vectors, and the code has undergone security review and adversarial
@@ -24,15 +26,16 @@ The original requirements combine goals that cannot all be guaranteed:
 
 - A network with no shared directory, DNS discovery, or relay cannot connect
   arbitrary Internet peers by NodeID alone. This build disables Iroh's default
-  external discovery and relay services; mDNS resolves direct addresses only
-  on the local network. Global reachability would require a separately
-  specified decentralized discovery/routing design.
+  external discovery and relay services; mDNS covers the local network and
+  Mainline DHT discovery with signed UDP handshakes is best-effort. NAT and
+  firewall behavior can still prevent direct connections.
 - Gossip transports announcements; it does not provide authoritative chain
   synchronization, data availability, or consensus.
 - Keeping only 50 full blocks is compatible with pruned operation, but not with
   independently rebuilding or auditing the entire chain state. Nodes still
   need a verifiable chain of headers and a defined trust/verification path to a
-  state snapshot.
+  state snapshot. The current state root does not supply a Merkle proof or
+  permit validation from a snapshot alone.
 - A newly written cryptocurrency cannot honestly be declared production-ready
   without a formal protocol, reviewed implementation, testing, and operational
   infrastructure.

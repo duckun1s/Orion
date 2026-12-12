@@ -11,7 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const CHAIN_ID: &str = "ORION-EXPERIMENTAL-V2";
+pub const CHAIN_ID: &str = "ORION-EXPERIMENTAL-V3";
 pub const REWARD: u64 = 1_000_000;
 pub const MAX_MEMO_BYTES: usize = 1_024;
 const MAX_TXS: usize = 128;
@@ -57,7 +57,7 @@ impl Transaction {
             nonce: self.nonce,
             memo: &self.memo,
         };
-        let mut bytes = b"ORION-TX-V2\0".to_vec();
+        let mut bytes = b"ORION-TX-V3\0".to_vec();
         bytes.extend(serde_json::to_vec(&payload)?);
         Ok(bytes)
     }
@@ -74,6 +74,7 @@ pub struct BlockHeader {
     pub height: u64,
     pub previous_hash: String,
     pub transaction_root: String,
+    pub state_root: String,
     pub timestamp: u64,
     pub target_zero_bits: u16,
     pub miner_address: String,
@@ -371,20 +372,24 @@ impl Blockchain {
         Ok(())
     }
 
-    pub fn work(&self) -> Result<Work> {
+    pub fn work(&self, miner_address: &str) -> Result<Work> {
+        validate_address(miner_address)?;
         let mut inner = self.inner.lock().expect("chain mutex poisoned");
         let timestamp = now()?;
         let transactions: Vec<_> = inner.mempool.iter().take(MAX_TXS).cloned().collect();
+        let resulting_accounts =
+            execute_block_accounts(&inner.snapshot.accounts, &transactions, miner_address)?;
         let header = BlockHeader {
             height: inner.snapshot.height + 1,
             previous_hash: inner.snapshot.current_hash.clone(),
             transaction_root: transaction_root(&transactions)?,
+            state_root: accounts_root(&resulting_accounts),
             timestamp,
             target_zero_bits: inner.snapshot.target_zero_bits,
-            miner_address: String::new(),
+            miner_address: miner_address.to_owned(),
             nonce: 0,
         };
-        let mut bytes = b"ORION-WORK-V2\0".to_vec();
+        let mut bytes = b"ORION-WORK-V3\0".to_vec();
         bytes.extend(serde_json::to_vec(&header)?);
         let job = Work {
             job_id: hex::encode(blake3::hash(&bytes).as_bytes()),
@@ -422,8 +427,10 @@ impl Blockchain {
         if timestamp != work.header.timestamp || work.expires_at < now()? {
             return Err(anyhow!("stale or invalid work timestamp"));
         }
+        if work.header.miner_address != miner_address {
+            return Err(anyhow!("miner address does not match the work job"));
+        }
         let mut header = work.header;
-        header.miner_address = miner_address.to_owned();
         header.nonce = nonce;
         let hash = block_hash(&header)?;
         if !has_leading_zero_bits(&hash, header.target_zero_bits) {
@@ -510,20 +517,15 @@ impl Blockchain {
             if block.cumulative_work != expected_work {
                 return Err(anyhow!("invalid cumulative work in branch"));
             }
-            for tx in &block.transactions {
-                apply_transaction(&mut candidate.accounts, tx)?;
+            let accounts = execute_block_accounts(
+                &candidate.accounts,
+                &block.transactions,
+                &block.header.miner_address,
+            )?;
+            if accounts_root(&accounts) != block.header.state_root {
+                return Err(anyhow!("invalid state root in branch"));
             }
-            let miner = candidate
-                .accounts
-                .entry(block.header.miner_address.clone())
-                .or_insert(Account {
-                    balance: 0,
-                    nonce: 0,
-                });
-            miner.balance = miner
-                .balance
-                .checked_add(REWARD)
-                .ok_or_else(|| anyhow!("miner balance overflow"))?;
+            candidate.accounts = accounts;
             candidate.height = block.header.height;
             candidate.current_hash = block.hash.clone();
             candidate.cumulative_work = block.cumulative_work;
@@ -734,20 +736,15 @@ fn apply_block(snapshot: &mut ChainSnapshot, block: &Block) -> Result<()> {
     if block.cumulative_work != expected_work {
         return Err(anyhow!("invalid cumulative work"));
     }
-    for tx in &block.transactions {
-        apply_transaction(&mut snapshot.accounts, tx)?;
+    let accounts = execute_block_accounts(
+        &snapshot.accounts,
+        &block.transactions,
+        &block.header.miner_address,
+    )?;
+    if accounts_root(&accounts) != block.header.state_root {
+        return Err(anyhow!("invalid block state root"));
     }
-    let miner = snapshot
-        .accounts
-        .entry(block.header.miner_address.clone())
-        .or_insert(Account {
-            balance: 0,
-            nonce: 0,
-        });
-    miner.balance = miner
-        .balance
-        .checked_add(REWARD)
-        .ok_or_else(|| anyhow!("miner balance overflow"))?;
+    snapshot.accounts = accounts;
     snapshot.height = block.header.height;
     snapshot.current_hash = block.hash.clone();
     snapshot.cumulative_work = block.cumulative_work;
@@ -756,6 +753,40 @@ fn apply_block(snapshot: &mut ChainSnapshot, block: &Block) -> Result<()> {
         snapshot.target_zero_bits = retarget(&snapshot.headers, snapshot.target_zero_bits);
     }
     Ok(())
+}
+
+fn execute_block_accounts(
+    accounts: &BTreeMap<String, Account>,
+    transactions: &[Transaction],
+    miner_address: &str,
+) -> Result<BTreeMap<String, Account>> {
+    let mut resulting_accounts = accounts.clone();
+    for tx in transactions {
+        apply_transaction(&mut resulting_accounts, tx)?;
+    }
+    let miner = resulting_accounts
+        .entry(miner_address.to_owned())
+        .or_insert(Account {
+            balance: 0,
+            nonce: 0,
+        });
+    miner.balance = miner
+        .balance
+        .checked_add(REWARD)
+        .ok_or_else(|| anyhow!("miner balance overflow"))?;
+    Ok(resulting_accounts)
+}
+
+fn accounts_root(accounts: &BTreeMap<String, Account>) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"ORION-STATE-ROOT-V1\0");
+    for (address, account) in accounts {
+        hash.update(&(address.len() as u64).to_le_bytes());
+        hash.update(address.as_bytes());
+        hash.update(&account.balance.to_le_bytes());
+        hash.update(&account.nonce.to_le_bytes());
+    }
+    hex::encode(hash.finalize().as_bytes())
 }
 
 fn append_archive_block(path: &Path, block: &Block) -> Result<u64> {
@@ -949,7 +980,7 @@ fn validate_pool_transaction(
 }
 
 pub fn block_hash(header: &BlockHeader) -> Result<String> {
-    let mut bytes = b"ORION-BLOCK-V2\0".to_vec();
+    let mut bytes = b"ORION-BLOCK-V3\0".to_vec();
     bytes.extend(serde_json::to_vec(header)?);
     Ok(hex::encode(blake3::hash(&bytes).as_bytes()))
 }
@@ -978,7 +1009,7 @@ pub fn has_leading_zero_bits(hash: &str, bits: u16) -> bool {
 
 fn transaction_root(transactions: &[Transaction]) -> Result<String> {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"ORION-TX-ROOT-V2\0");
+    hash.update(b"ORION-TX-ROOT-V3\0");
     for tx in transactions {
         hash.update(blake3::hash(&serde_json::to_vec(tx)?).as_bytes());
     }
@@ -1160,9 +1191,8 @@ mod tests {
         let duplicate_nonce =
             make_transaction(&sender, recipient.address.clone(), 1_000, 0, String::new()).unwrap();
         assert!(chain.add_transaction(duplicate_nonce).is_err());
-        let work = chain.work().unwrap();
+        let work = chain.work(&miner.address).unwrap();
         let mut header = work.header.clone();
-        header.miner_address = miner.address.clone();
         let nonce = (0..u64::MAX)
             .find(|nonce| {
                 header.nonce = *nonce;
@@ -1178,6 +1208,10 @@ mod tests {
         assert_eq!(chain.balance(&sender.address).nonce, 1);
         assert_eq!(chain.balance(&recipient.address).balance, 1_000);
         assert_eq!(chain.balance(&miner.address).balance, REWARD);
+        assert_eq!(
+            block.header.state_root,
+            accounts_root(&chain.snapshot().accounts)
+        );
         assert_eq!(block.cumulative_work, 2);
         assert_eq!(chain.snapshot().cumulative_work, 2);
         let reused_nonce =
@@ -1188,10 +1222,12 @@ mod tests {
     }
 
     fn mine_branch_block(snapshot: &mut ChainSnapshot, miner: &str) -> Block {
+        let resulting_accounts = execute_block_accounts(&snapshot.accounts, &[], miner).unwrap();
         let mut header = BlockHeader {
             height: snapshot.height + 1,
             previous_hash: snapshot.current_hash.clone(),
             transaction_root: transaction_root(&[]).unwrap(),
+            state_root: accounts_root(&resulting_accounts),
             timestamp: now().unwrap().max(
                 snapshot
                     .headers
@@ -1218,14 +1254,7 @@ mod tests {
             hash: hash.clone(),
             cumulative_work,
         };
-        let account = snapshot
-            .accounts
-            .entry(miner.to_owned())
-            .or_insert(Account {
-                balance: 0,
-                nonce: 0,
-            });
-        account.balance += REWARD;
+        snapshot.accounts = resulting_accounts;
         snapshot.height = header.height;
         snapshot.current_hash = hash;
         snapshot.cumulative_work = cumulative_work;
@@ -1247,18 +1276,8 @@ mod tests {
         let canonical_miner = crypto::new_wallet();
         let fork_miner = crypto::new_wallet();
         for _ in 0..2 {
-            let work = chain.work().unwrap();
-            let block = mine_branch_block(
-                &mut ChainSnapshot {
-                    height: work.header.height - 1,
-                    current_hash: work.header.previous_hash.clone(),
-                    cumulative_work: chain.snapshot().cumulative_work,
-                    target_zero_bits: chain.snapshot().target_zero_bits,
-                    accounts: BTreeMap::new(),
-                    headers: Vec::new(),
-                },
-                &canonical_miner.address,
-            );
+            let mut candidate = chain.snapshot();
+            let block = mine_branch_block(&mut candidate, &canonical_miner.address);
             chain.accept_block(block).unwrap();
         }
         assert_eq!(chain.snapshot().cumulative_work, 4);
@@ -1318,9 +1337,8 @@ mod tests {
         )
         .unwrap();
         chain.add_transaction(tx.clone()).unwrap();
-        let work = chain.work().unwrap();
+        let work = chain.work(&old_miner.address).unwrap();
         let mut header = work.header.clone();
-        header.miner_address = old_miner.address.clone();
         let nonce = (0..u64::MAX)
             .find(|nonce| {
                 header.nonce = *nonce;
@@ -1355,7 +1373,7 @@ mod tests {
         assert!(chain
             .replace_from_archive(&candidate_path, Some((3, 6)))
             .unwrap());
-        let requeued = chain.work().unwrap().transactions;
+        let requeued = chain.work(&fork_miner.address).unwrap().transactions;
         assert_eq!(requeued.len(), 1);
         assert_eq!(requeued[0].id().unwrap(), tx.id().unwrap());
 
@@ -1377,6 +1395,49 @@ mod tests {
         assert_eq!(validator.tip(), (0, 0));
         validator.validate_page(1, &[first]).unwrap();
         assert_eq!(validator.tip(), (1, 2));
+    }
+
+    #[test]
+    fn block_with_a_forged_state_root_is_rejected_after_valid_proof_of_work() {
+        let initial = genesis_snapshot(1);
+        let mut mining_snapshot = initial.clone();
+        let miner = crypto::new_wallet();
+        let mut block = mine_branch_block(&mut mining_snapshot, &miner.address);
+        block.header.state_root = "00".repeat(32);
+        block.header.nonce = (0..u64::MAX)
+            .find(|nonce| {
+                block.header.nonce = *nonce;
+                let hash = block_hash(&block.header).unwrap();
+                has_leading_zero_bits(&hash, block.header.target_zero_bits)
+            })
+            .unwrap();
+        block.hash = block_hash(&block.header).unwrap();
+
+        let mut validation_snapshot = initial;
+        let error = apply_block(&mut validation_snapshot, &block).unwrap_err();
+        assert!(error.to_string().contains("invalid block state root"));
+    }
+
+    #[test]
+    fn accounts_root_commits_to_zero_balance_accounts_and_nonces() {
+        let address = crypto::new_wallet().address;
+        let empty_root = accounts_root(&BTreeMap::new());
+        let mut accounts = BTreeMap::from([(
+            address.clone(),
+            Account {
+                balance: 0,
+                nonce: 0,
+            },
+        )]);
+        let zero_account_root = accounts_root(&accounts);
+        assert_ne!(empty_root, zero_account_root);
+
+        accounts.get_mut(&address).unwrap().nonce = 1;
+        let nonce_root = accounts_root(&accounts);
+        assert_ne!(zero_account_root, nonce_root);
+
+        accounts.get_mut(&address).unwrap().balance = 1;
+        assert_ne!(nonce_root, accounts_root(&accounts));
     }
 
     #[test]
@@ -1408,6 +1469,7 @@ mod tests {
                 height: 1,
                 previous_hash: "genesis".into(),
                 transaction_root: String::new(),
+                state_root: String::new(),
                 timestamp: 100,
                 target_zero_bits: 1,
                 miner_address: "miner".into(),
@@ -1419,6 +1481,7 @@ mod tests {
                 height: 2,
                 previous_hash: "parent".into(),
                 transaction_root: transaction_root(&[]).unwrap(),
+                state_root: String::new(),
                 timestamp: 99,
                 target_zero_bits: 1,
                 miner_address: "miner".into(),

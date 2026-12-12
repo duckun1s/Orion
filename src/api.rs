@@ -165,12 +165,20 @@ async fn work(
     State(state): State<AppState>,
     Query(query): Query<WorkQuery>,
 ) -> Result<Json<blockchain::Work>, ApiError> {
-    if let Some(address) = query.miner_address {
+    if let Some(address) = &query.miner_address {
         if address.len() != 68 || !address.starts_with("orn1") {
             return Err(ApiError::bad_request("invalid miner address".into()));
         }
     }
-    state.chain.work().map(Json).map_err(ApiError::internal)
+    let miner_address = query
+        .miner_address
+        .as_deref()
+        .unwrap_or(&state.wallet.address);
+    state
+        .chain
+        .work(miner_address)
+        .map(Json)
+        .map_err(ApiError::internal)
 }
 
 async fn submit_work(

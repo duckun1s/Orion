@@ -4,14 +4,15 @@ Orion est un prototype Rust d’une chaîne à comptes avec signatures
 post-quantiques ML-DSA-65, preuve de travail BLAKE3, API REST et propagation
 gossip iroh avec synchronisation unicast des blocs depuis genesis.
 **Ce logiciel n’est pas un mainnet audité : n’y envoyez pas de fonds réels.**
-Le protocole V2 reste expérimental; engagements d’état et gouvernance ne sont
+Le protocole V3 reste expérimental; gouvernance et engagements d’état ne sont
 pas finalisés.
 
-## Protocole V2 expérimental
+## Protocole V3 expérimental
 
-V2 utilise un nouvel identifiant de chaîne et de nouveaux domaines de hachage.
-Les données V1 ne sont pas migrées. Sauvegardez-les séparément puis utilisez un
-nouveau répertoire de données avant le premier démarrage V2. Les blocs canoniques
+V3 introduit un nouvel identifiant de chaîne et des engagements d’état
+`state_root` dans chaque en-tête, calculés sur les comptes après transactions
+et récompense du mineur. Les données V1/V2 ne sont pas migrées : sauvegardez-les
+séparément puis utilisez un nouveau répertoire de données. Les blocs canoniques
 sont archivés dans `blocks.jsonl` et rejoués depuis genesis au démarrage; les
 50 blocs récents restent dans `blocks_window.json`. La synchronisation demande
 et valide l’archive complète par pages bornées depuis un pair connu; le
