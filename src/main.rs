@@ -8,7 +8,7 @@ use api::{AppState, MinerStatus};
 use blockchain::{block_hash, Blockchain};
 use clap::Parser;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -30,10 +30,21 @@ struct Args {
     threads: usize,
     #[arg(long = "peer")]
     peers: Vec<String>,
-    #[arg(long, default_value = "127.0.0.1:8080")]
+    #[arg(
+        long,
+        help = "Only connect to explicitly supplied or previously trusted peers"
+    )]
+    manual_peers_only: bool,
+    #[arg(long, default_value_t = default_api_address())]
     api_address: SocketAddr,
     #[arg(long, default_value = "orion-data")]
     data_dir: PathBuf,
+    #[arg(long)]
+    wallet_path: Option<PathBuf>,
+}
+
+fn default_api_address() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)
 }
 
 fn default_threads() -> usize {
@@ -44,15 +55,22 @@ fn default_threads() -> usize {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let exe = std::env::current_exe().context("locating executable")?;
-    let wallet_path = exe
-        .parent()
-        .context("executable has no parent directory")?
-        .join("wallet.json");
+    let wallet_path = args.wallet_path.unwrap_or(
+        exe.parent()
+            .context("executable has no parent directory")?
+            .join("wallet.json"),
+    );
     let wallet = crypto::load_or_create_wallet(&wallet_path)?;
     println!("Wallet: {}", wallet.address);
 
     let chain = Arc::new(Blockchain::open(&args.data_dir)?);
-    let net = network::start(chain.clone(), &args.data_dir, &args.peers).await?;
+    let net = network::start(
+        chain.clone(),
+        &args.data_dir,
+        &args.peers,
+        args.manual_peers_only,
+    )
+    .await?;
     println!("Iroh NodeID: {}", net.node_id);
     let do_mine = !args.no_mine && args.threads > 0;
     let miner = MinerStatus {

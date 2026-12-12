@@ -8,12 +8,13 @@ hash domains, rejects old V1 state, archives blocks locally, and replays that
 archive at startup. It tracks cumulative work and can reorganize a supplied
 branch that connects within its retained 50-block window. It now has an
 experimental Iroh unicast synchronization protocol that downloads and
-validates the full archive from genesis, plus gossip heartbeat-based peer
-discovery. It does not implement state-root proofs, mDNS, or independent wallet
-signing. Wallet encryption uses AES-GCM with a key derived using Argon2id and
-BLAKE3. No mainnet should launch until the consensus rules are frozen,
-independent implementations pass shared test vectors, and the code has
-undergone security review and adversarial testing.
+validates the full archive from genesis, mDNS-based LAN peer discovery, and
+peer-to-peer multi-process integration tests. It does not implement
+state-root proofs or independent wallet signing. Wallet encryption uses
+AES-GCM with a key derived using Argon2id and BLAKE3. No mainnet should launch
+until the consensus rules are frozen, independent implementations pass shared
+test vectors, and the code has undergone security review and adversarial
+testing.
 
 The current implementation is useful for local development and exercising the
 wallet, transaction accounting, PoW, REST API, and iroh gossip paths. It is not
@@ -21,9 +22,11 @@ safe for real funds or for exposing the API to untrusted networks.
 
 The original requirements combine goals that cannot all be guaranteed:
 
-- NAT traversal can often avoid manual port forwarding, but it cannot guarantee
-  free, permanent reachability. Peers behind restrictive networks need reachable
-  relays and a discovery/bootstrap mechanism maintained by someone.
+- A network with no shared directory, DNS discovery, or relay cannot connect
+  arbitrary Internet peers by NodeID alone. This build disables Iroh's default
+  external discovery and relay services; mDNS resolves direct addresses only
+  on the local network. Global reachability would require a separately
+  specified decentralized discovery/routing design.
 - Gossip transports announcements; it does not provide authoritative chain
   synchronization, data availability, or consensus.
 - Keeping only 50 full blocks is compatible with pruned operation, but not with
@@ -102,31 +105,29 @@ signing, key rotation, and the consequences of trusting checkpoints.
 
 ### P2P connectivity and synchronization
 
-Use iroh for encrypted transports and NAT traversal, and gossip for
-best-effort announcements of blocks, transactions, and heartbeats. Treat these
-as transport choices, not consensus guarantees. Pin a compatible iroh /
-iroh-gossip release only after integration tests cover the exact APIs and
-upgrade behavior.
-
-Ship a small, replaceable set of bootstrap node addresses and relay/discovery
-configuration. Operators may also supply peers on the command line. mDNS is
-for local-network discovery only; it is not internet-wide discovery. Peer
-heartbeats should be signed, rate-limited, expiry-bounded, and treated as
-untrusted hints. A downloaded peer list never establishes peer correctness.
+Use direct-only Iroh transports and gossip for best-effort announcements of
+blocks, transactions, and heartbeats. No relay service, DNS directory, fixed
+NodeID, peer address, or bootstrap server is configured in the source.
+Operators may provide peer NodeIDs with `--peer`; the LAN mDNS service resolves
+those identities to direct IPv4 addresses. Automatic local discovery can be
+restricted with `--manual-peers-only`. mDNS is not Internet-wide discovery,
+and direct connections can fail across NATs or firewalls. Peer heartbeats
+remain untrusted hints; a downloaded peer list never establishes correctness.
 
 The experimental implementation separates synchronization from gossip: it
 fetches bounded pages of blocks from genesis, validates each block and state
 transition locally, then replaces the archive only when the verified
 cumulative work is strictly greater. Gossip heartbeats can trigger a sync, but
-they are untrusted hints. This path has unit tests, not multi-node fault,
-partition, or adversarial tests. Handle partitions, stale peers,
+they are untrusted hints. The `tests/multi_node.rs` integration suite launches
+separate node processes and covers competing forks, transitive peer sync, and
+rejection of a corrupt peer response. These tests are not a substitute for
+multi-node fault, partition, or adversarial testing. Handle partitions, stale peers,
 reorganizations, duplicate messages, and resource limits before production.
 The operator must be able to run a node without relying on a single bootstrap
 operator.
 
-Zero port forwarding can be a usability target, not a universal service-level
-guarantee. Direct connectivity may fail; relay availability and bandwidth have
-real operational costs even if donated by community operators.
+With relays disabled, the node requires direct reachability; NAT traversal and
+zero-port-forwarding connectivity are not provided by this build.
 
 ### Mining and external work
 

@@ -1369,10 +1369,8 @@ mod tests {
             snapshot: genesis_snapshot(1),
         };
         let mut snapshot = genesis_snapshot(1);
-        let first = mine_branch_block(
-            &mut snapshot,
-            "orn1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        );
+        let miner = crypto::new_wallet();
+        let first = mine_branch_block(&mut snapshot, &miner.address);
         let mut invalid = first.clone();
         invalid.cumulative_work += 1;
         assert!(validator.validate_page(1, &[invalid]).is_err());

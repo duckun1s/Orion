@@ -4,8 +4,8 @@ Orion est un prototype Rust d’une chaîne à comptes avec signatures
 post-quantiques ML-DSA-65, preuve de travail BLAKE3, API REST et propagation
 gossip iroh avec synchronisation unicast des blocs depuis genesis.
 **Ce logiciel n’est pas un mainnet audité : n’y envoyez pas de fonds réels.**
-Le protocole V2 reste expérimental; découverte, engagements d’état et
-gouvernance ne sont pas finalisés.
+Le protocole V2 reste expérimental; engagements d’état et gouvernance ne sont
+pas finalisés.
 
 ## Protocole V2 expérimental
 
@@ -41,25 +41,29 @@ lancement. En l’absence de terminal interactif, le nœud utilise le mode vide;
 définissez `ORION_WALLET_PASS` pour déverrouiller un wallet protégé. L’API est
 strictement limitée à `127.0.0.1:8080`. `--no-mine` désactive le minage;
 `--threads N` définit le nombre de workers. Le NodeID iroh est stable et sa clé
-est conservée dans `orion-data/node-secret.key`.
+est conservée dans `orion-data/node-secret.key`. `--wallet-path` permet de
+choisir un fichier wallet distinct pour chaque instance.
 
 Pour rejoindre un réseau existant, passez au moins un NodeID affiché par un
 nœud déjà connecté. Les NodeID connus sont conservés dans
-`orion-data/peers.json`; les annonces gossip et les heartbeats peuvent ensuite
-enrichir cette liste et déclencher une synchronisation :
+`orion-data/peers.json`. La découverte mDNS sur le réseau local résout les
+NodeID en adresses directes et, par défaut, permet aux nœuds de se joindre sans
+annuaire externe. `--manual-peers-only` limite les connexions aux pairs
+explicitement fournis ou déjà approuvés :
 
 ```sh
 ./target/release/orion-node --peer <NODE_ID>
 ```
 
+Le transport est direct uniquement : les relais et services DNS tiers d’Iroh
+sont désactivés. Sans mDNS local ni relais/annuaire central, un NodeID seul ne
+permet pas de joindre un pair distant derrière un NAT. La connexion Internet
+entre réseaux différents n’est donc pas garantie; le logiciel ne contient
+aucune adresse IP, identité de pair ou adresse d’amorçage prédéfinie.
+
 Le binaire Windows précompilé est `orion.exe`; lancez-le dans PowerShell avec
 `.\orion.exe --threads 1`. Le binaire Linux précompilé est `orion-linux`;
 utilisez `./orion-linux --threads 1`.
-
-Sans pair d’amorçage connu, le nœud ne peut pas découvrir spontanément ce
-réseau: il n’y a pas de mDNS ni de service bootstrap public. Le NAT traversal
-peut utiliser les relais configurés par iroh; leur disponibilité n’est pas
-garantie gratuitement ni sans connexion Internet.
 
 ### Windows et compilation croisée depuis Linux
 
@@ -130,10 +134,11 @@ son wallet local déverrouillé.
 La synchronisation P2P, le choix de branche par travail cumulé et la reprise
 après réorganisation sont expérimentaux et n’ont pas subi de tests multi-nœuds
 ou d’audit indépendant. Il n’existe ni snapshot avec preuve d’état, ni
-découverte mDNS, ni bootstrap public exploité. `peers.json` et le gossip ne
-garantissent pas la disponibilité ou la convergence. Le wallet accepte un mot
-de passe vide si l’utilisateur appuie sur Entrée; ce mode n’est pas sûr pour
-des fonds réels. L’API n’a pas d’authentification et `/wallet/new` renvoie une
-nouvelle clé privée. Une compilation réussie ne certifie pas la sécurité du
-consensus ni l’aptitude à recevoir des fonds. Voir
+découverte globale ni bootstrap public exploité; mDNS ne couvre que le LAN.
+`peers.json` et le gossip ne garantissent pas la disponibilité ou la
+convergence. Le wallet accepte un mot de passe vide si l’utilisateur appuie
+sur Entrée; ce mode n’est pas sûr pour des fonds réels. L’API n’a pas
+d’authentification et `/wallet/new` renvoie une nouvelle clé privée. Une
+compilation réussie ne certifie pas la sécurité du consensus ni l’aptitude à
+recevoir des fonds. Voir
 [la conception et les critères de lancement](docs/production-architecture.md).

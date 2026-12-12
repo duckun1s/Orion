@@ -1,0 +1,445 @@
+use iroh::{
+    endpoint::presets,
+    protocol::{AcceptError, ProtocolHandler, Router},
+    Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
+};
+use iroh_gossip::Gossip;
+use mdns_sd::{ServiceDaemon, ServiceInfo};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MDNS_SERVICE_TYPE: &str = "_orion._udp.local.";
+const SYNC_ALPN: &[u8] = b"/orion/sync/2";
+const CHAIN_ID: &str = "ORION-EXPERIMENTAL-V2";
+const MINER: &str = "orn1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Header {
+    height: u64,
+    previous_hash: String,
+    transaction_root: String,
+    timestamp: u64,
+    target_zero_bits: u16,
+    miner_address: String,
+    nonce: u64,
+}
+
+#[derive(Deserialize)]
+struct Work {
+    job_id: String,
+    header: Header,
+}
+
+struct TestNode {
+    child: Child,
+    api: SocketAddr,
+    log_path: PathBuf,
+}
+
+impl TestNode {
+    fn start(root: &Path, name: &str, peer: Option<&str>) -> Self {
+        let data_dir = root.join(format!("{name}-data"));
+        let wallet_path = root.join(format!("{name}-wallet.json"));
+        let log_path = root.join(format!("{name}.log"));
+        fs::create_dir_all(&data_dir).unwrap();
+        let api = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), free_port());
+        let log = File::create(&log_path).unwrap();
+        let stdout = log.try_clone().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_orion-node"));
+        command
+            .arg("--no-mine")
+            .arg("--threads")
+            .arg("0")
+            .arg("--manual-peers-only")
+            .arg("--api-address")
+            .arg(api.to_string())
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--wallet-path")
+            .arg(&wallet_path)
+            .env("ORION_WALLET_PASS", "integration-test-only")
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(log));
+        if let Some(peer) = peer {
+            command.arg("--peer").arg(peer);
+        }
+        let child = command.spawn().unwrap();
+        let mut node = Self {
+            child,
+            api,
+            log_path,
+        };
+        node.wait_ready();
+        node
+    }
+
+    fn wait_ready(&mut self) {
+        wait_until(Duration::from_secs(20), "node API startup", || {
+            self.child.try_wait().unwrap().is_none()
+                && TcpStream::connect_timeout(&self.api, Duration::from_millis(100)).is_ok()
+        });
+        assert!(
+            self.log_contents().contains("Iroh NodeID:"),
+            "node did not report its identity: {}",
+            self.log_contents()
+        );
+    }
+
+    fn node_id(&self) -> String {
+        self.log_contents()
+            .lines()
+            .find_map(|line| line.strip_prefix("Iroh NodeID: "))
+            .expect("node identity should be present in startup log")
+            .trim()
+            .to_owned()
+    }
+
+    fn log_contents(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn status(&self) -> serde_json::Value {
+        http_json(self.api, "GET", "/status", None)
+    }
+
+    fn mine_one_block(&self) {
+        let work: Work = serde_json::from_value(http_json(self.api, "GET", "/work", None)).unwrap();
+        let mut header = work.header;
+        header.miner_address = MINER.to_owned();
+        header.nonce = 0;
+        let mut encoded_header = serde_json::to_vec(&header).unwrap();
+        let nonce_suffix = b",\"nonce\":0}";
+        assert!(encoded_header.ends_with(nonce_suffix));
+        encoded_header.truncate(encoded_header.len() - 1);
+        let nonce_offset = encoded_header.len() - 1;
+        encoded_header.truncate(nonce_offset);
+        let nonce = (0..u64::MAX)
+            .find(|nonce| {
+                let mut decimal = [0u8; 20];
+                let decimal_range = decimal_u64(*nonce, &mut decimal);
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"ORION-BLOCK-V2\0");
+                hasher.update(&encoded_header);
+                hasher.update(&decimal[decimal_range]);
+                hasher.update(b"}");
+                leading_zero_bits(hasher.finalize().as_bytes(), header.target_zero_bits)
+            })
+            .expect("expected to find proof of work");
+        header.nonce = nonce;
+        let body = serde_json::json!({
+            "job_id": work.job_id,
+            "miner_address": MINER,
+            "nonce": nonce,
+            "timestamp": header.timestamp,
+        });
+        let response = http_json(
+            self.api,
+            "POST",
+            "/work/submit",
+            Some(body.to_string().as_bytes()),
+        );
+        assert_eq!(response["header"]["height"].as_u64(), Some(header.height));
+    }
+
+    fn stop(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            self.child.kill().unwrap();
+            self.child.wait().unwrap();
+        }
+    }
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn http_json(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> serde_json::Value {
+    let body = body.unwrap_or_default();
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (headers, content) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.starts_with("HTTP/1.1 200"),
+        "unexpected API response: {response}"
+    );
+    serde_json::from_str(content).unwrap()
+}
+
+fn leading_zero_bits(hash: &[u8], bits: u16) -> bool {
+    let full_bytes = usize::from(bits / 8);
+    hash[..full_bytes].iter().all(|byte| *byte == 0)
+        && (bits.is_multiple_of(8) || hash[full_bytes] >> (8 - bits % 8) == 0)
+}
+
+fn decimal_u64(value: u64, buffer: &mut [u8; 20]) -> std::ops::Range<usize> {
+    let mut value = value;
+    let mut index = buffer.len();
+    loop {
+        index -= 1;
+        buffer[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return index..buffer.len();
+        }
+    }
+}
+
+fn wait_until(timeout: Duration, label: &str, mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(predicate(), "{label} not met within {timeout:?}");
+}
+
+fn temp_workspace() -> PathBuf {
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("orion-multi-node-{}-{id}", std::process::id()));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+struct TempWorkspace(PathBuf);
+
+impl std::ops::Deref for TempWorkspace {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct InvalidSync {
+    requests: Arc<AtomicUsize>,
+    response: Vec<u8>,
+}
+
+impl std::fmt::Debug for InvalidSync {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InvalidSync")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProtocolHandler for InvalidSync {
+    async fn accept(&self, connection: iroh::endpoint::Connection) -> Result<(), AcceptError> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let result = async {
+            let (mut send, _) = connection.accept_bi().await?;
+            send.write_all(&self.response).await?;
+            send.finish()?;
+            connection.closed().await;
+            Ok::<_, std::io::Error>(())
+        }
+        .await;
+        result.map_err(AcceptError::from_err)
+    }
+}
+
+struct FakePeer {
+    _router: Router,
+    _mdns: ServiceDaemon,
+}
+
+impl FakePeer {
+    async fn start() -> (Self, String, Arc<AtomicUsize>) {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let node_id = endpoint.id().to_string();
+        let address = endpoint.addr();
+        let direct_addresses: Vec<_> = address
+            .ip_addrs()
+            .filter(|address| !address.ip().is_loopback() && !address.ip().is_unspecified())
+            .map(|address| (address.ip(), address.port()))
+            .collect();
+        let port = direct_addresses.first().unwrap().1;
+        let local_addresses: Vec<_> = direct_addresses
+            .into_iter()
+            .filter(|(_, advertised_port)| *advertised_port == port)
+            .map(|(ip, _)| ip)
+            .collect();
+        let mdns = ServiceDaemon::new().unwrap();
+        let instance_name = node_id.chars().take(32).collect::<String>();
+        let hostname = format!("orion-{instance_name}.local.");
+        let service = ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            &instance_name,
+            &hostname,
+            local_addresses.as_slice(),
+            port,
+            &[("node-id", node_id.as_str())][..],
+        )
+        .unwrap();
+        mdns.register(service).unwrap();
+
+        let mut tx_root = blake3::Hasher::new();
+        tx_root.update(b"ORION-TX-ROOT-V2\0");
+        let invalid_block = serde_json::json!({
+            "header": {
+                "height": 1,
+                "previous_hash": hex::encode(blake3::hash(CHAIN_ID.as_bytes()).as_bytes()),
+                "transaction_root": hex::encode(tx_root.finalize().as_bytes()),
+                "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+                "target_zero_bits": 22,
+                "miner_address": MINER,
+                "nonce": 0
+            },
+            "transactions": [],
+            "hash": "00".repeat(32),
+            "cumulative_work": 1u64 << 22
+        });
+        let response = serde_json::json!({
+            "chain_id": CHAIN_ID,
+            "start_height": 1,
+            "tip_height": 1,
+            "cumulative_work": 1u64 << 22,
+            "blocks": [invalid_block]
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let router = Router::builder(endpoint)
+            .accept(iroh_gossip::ALPN, gossip)
+            .accept(
+                SYNC_ALPN,
+                InvalidSync {
+                    requests: requests.clone(),
+                    response: serde_json::to_vec(&response).unwrap(),
+                },
+            )
+            .spawn();
+        (
+            Self {
+                _router: router,
+                _mdns: mdns,
+            },
+            node_id,
+            requests,
+        )
+    }
+}
+
+#[test]
+fn fork_syncs_peer_to_peer_and_invalid_remote_chain_is_rejected() {
+    let workspace = TempWorkspace(temp_workspace());
+    let mut upstream = TestNode::start(&workspace, "upstream", None);
+    upstream.mine_one_block();
+    upstream.mine_one_block();
+
+    let mut isolated = TestNode::start(&workspace, "isolated", None);
+    isolated.mine_one_block();
+    assert_eq!(isolated.status()["height"].as_u64(), Some(1));
+    assert_eq!(upstream.status()["height"].as_u64(), Some(2));
+    assert_ne!(
+        isolated.status()["current_hash"],
+        upstream.status()["current_hash"]
+    );
+
+    isolated.stop();
+    let upstream_id = upstream.node_id();
+    let isolated = TestNode::start(&workspace, "isolated", Some(&upstream_id));
+    wait_until(Duration::from_secs(30), "fork synchronization", || {
+        isolated.status()["current_hash"] == upstream.status()["current_hash"]
+    });
+    assert_eq!(isolated.status()["height"].as_u64(), Some(2));
+
+    let downstream = TestNode::start(&workspace, "downstream", Some(&upstream.node_id()));
+    wait_until(
+        Duration::from_secs(30),
+        "hop-by-hop synchronization",
+        || downstream.status()["current_hash"] == upstream.status()["current_hash"],
+    );
+    assert_eq!(downstream.status()["height"].as_u64(), Some(2));
+    assert_eq!(
+        downstream.status()["cumulative_work"],
+        upstream.status()["cumulative_work"]
+    );
+
+    drop(downstream);
+    drop(isolated);
+    upstream.stop();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (fake_peer, fake_id, requests) = runtime.block_on(FakePeer::start());
+    let invalid = TestNode::start(&workspace, "invalid-source", Some(&fake_id));
+    wait_until(Duration::from_secs(20), "invalid peer request", || {
+        requests.load(Ordering::Relaxed) > 0
+    });
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(invalid.status()["height"].as_u64(), Some(0));
+    assert_eq!(invalid.status()["cumulative_work"].as_u64(), Some(0));
+    assert!(invalid
+        .log_contents()
+        .contains("invalid synchronized block"));
+    drop(invalid);
+    drop(fake_peer);
+}
+
+#[tokio::test]
+async fn local_discovery_only_advertises_direct_addresses() {
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .secret_key(SecretKey::generate())
+        .bind()
+        .await
+        .unwrap();
+    let address: EndpointAddr = endpoint.addr();
+    assert!(address
+        .addrs
+        .iter()
+        .all(|addr| matches!(addr, TransportAddr::Ip(_))));
+}

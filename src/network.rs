@@ -2,17 +2,20 @@ use crate::blockchain::{Block, Blockchain, Transaction, CHAIN_ID, SYNC_BATCH_MAX
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use iroh::{
+    address_lookup::memory::MemoryLookup,
     endpoint::{presets, Connection},
     protocol::{AcceptError, ProtocolHandler, Router},
-    Endpoint, EndpointId, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
 };
 use iroh_gossip::{Event, Gossip, TopicId};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
     io::Write,
+    net::{IpAddr, SocketAddr, SocketAddrV6},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
@@ -27,6 +30,7 @@ const SYNC_ALPN: &[u8] = b"/orion/sync/2";
 const MAX_SYNC_REQUEST_BYTES: usize = 4 * 1024;
 const MAX_SYNC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SYNC_CONNECTIONS: usize = 4;
+const MDNS_SERVICE_TYPE: &str = "_orion._udp.local.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
@@ -54,6 +58,8 @@ pub struct Network {
     data_dir: PathBuf,
     sync_lock: Arc<Mutex<()>>,
     router: Router,
+    mdns: ServiceDaemon,
+    mdns_service_name: String,
 }
 
 impl Network {
@@ -77,7 +83,12 @@ impl Network {
         self.router
             .shutdown()
             .await
-            .context("shutting down Iroh router")
+            .context("shutting down Iroh router")?;
+        self.mdns
+            .unregister(&self.mdns_service_name)
+            .context("unregistering local mDNS service")?;
+        self.mdns.shutdown().context("stopping mDNS discovery")?;
+        Ok(())
     }
 
     async fn sync_peer(&self, peer_id: &str) -> Result<bool> {
@@ -254,7 +265,10 @@ impl ProtocolHandler for SyncProtocol {
             .map_err(AcceptError::from_err)?;
         let result = self.serve(connection).await;
         drop(permit);
-        result.map_err(|error| AcceptError::from_err(std::io::Error::other(error.to_string())))
+        result.map_err(|error| {
+            eprintln!("Rejected chain sync request: {error:#}");
+            AcceptError::from_err(std::io::Error::other(error.to_string()))
+        })
     }
 }
 
@@ -301,14 +315,73 @@ impl SyncProtocol {
             .await
             .context("writing sync response")?;
         send.finish().context("finishing sync response")?;
+        connection.closed().await;
         Ok(())
     }
+}
+
+fn start_mdns_discovery(
+    receiver: mdns_sd::Receiver<ServiceEvent>,
+    address_lookup: MemoryLookup,
+    local_node_id: String,
+    discovered_peers: tokio::sync::mpsc::UnboundedSender<EndpointId>,
+) {
+    std::thread::spawn(move || {
+        while let Ok(event) = receiver.recv() {
+            let ServiceEvent::ServiceResolved(service) = event else {
+                continue;
+            };
+            let Some(peer_id) = service.get_property_val_str("node-id") else {
+                continue;
+            };
+            if peer_id == local_node_id {
+                continue;
+            }
+            let Ok(peer_id) = EndpointId::from_str(peer_id) else {
+                eprintln!("Ignoring malformed NodeID from local mDNS");
+                continue;
+            };
+            let addresses: Vec<_> = service
+                .get_addresses()
+                .iter()
+                .filter_map(|address| match address {
+                    mdns_sd::ScopedIp::V4(address) => Some(TransportAddr::Ip(SocketAddr::new(
+                        IpAddr::V4(*address.addr()),
+                        service.get_port(),
+                    ))),
+                    mdns_sd::ScopedIp::V6(address) => {
+                        Some(TransportAddr::Ip(SocketAddr::V6(SocketAddrV6::new(
+                            *address.addr(),
+                            service.get_port(),
+                            0,
+                            address.scope_id().index,
+                        ))))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if addresses.is_empty() {
+                continue;
+            }
+            address_lookup.add_endpoint_info(EndpointAddr::from_parts(peer_id, addresses));
+            let _ = discovered_peers.send(peer_id);
+        }
+    });
+}
+
+fn persist_peers(path: &Path, peers: &BTreeSet<String>) -> Result<()> {
+    let temp_path = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(peers)?;
+    fs::write(&temp_path, bytes).context("writing temporary peers list")?;
+    fs::rename(&temp_path, path).context("replacing peers.json")?;
+    Ok(())
 }
 
 pub async fn start(
     chain: Arc<Blockchain>,
     data_dir: &Path,
     bootstrap: &[String],
+    manual_peers_only: bool,
 ) -> Result<Network> {
     let node_key_path = data_dir.join("node-secret.key");
     let node_key = if node_key_path.exists() {
@@ -327,12 +400,55 @@ pub async fn start(
         }
         key
     };
-    let endpoint = Endpoint::builder(presets::N0)
+    let address_lookup = MemoryLookup::new();
+    let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(node_key)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(address_lookup.clone())
         .bind()
         .await
-        .context("binding iroh endpoint")?;
+        .context("binding direct-only Iroh endpoint")?;
     let node_id = endpoint.id().to_string();
+    let endpoint_addr = endpoint.addr();
+    let direct_addresses: Vec<_> = endpoint_addr
+        .ip_addrs()
+        .filter(|address| !address.ip().is_loopback() && !address.ip().is_unspecified())
+        .map(|address| (address.ip(), address.port()))
+        .collect();
+    let endpoint_port = direct_addresses
+        .first()
+        .map(|(_, port)| *port)
+        .context("Iroh endpoint has no direct IP address for local discovery")?;
+    let local_addresses: Vec<_> = direct_addresses
+        .into_iter()
+        .filter(|(_, port)| *port == endpoint_port)
+        .map(|(ip, _)| ip)
+        .collect();
+    let mdns = ServiceDaemon::new().context("starting local mDNS discovery")?;
+    let instance_name = node_id.chars().take(32).collect::<String>();
+    let hostname = format!("orion-{instance_name}.local.");
+    let service_info = ServiceInfo::new(
+        MDNS_SERVICE_TYPE,
+        &instance_name,
+        &hostname,
+        local_addresses.as_slice(),
+        endpoint_port,
+        &[("node-id", node_id.as_str())][..],
+    )
+    .context("creating local mDNS service")?;
+    let mdns_service_name = service_info.get_fullname().to_owned();
+    mdns.register(service_info)
+        .context("registering local mDNS service")?;
+    let mdns_receiver = mdns
+        .browse(MDNS_SERVICE_TYPE)
+        .context("browsing for local Orion peers")?;
+    let (discovered_tx, mut discovered_rx) = tokio::sync::mpsc::unbounded_channel();
+    start_mdns_discovery(
+        mdns_receiver,
+        address_lookup.clone(),
+        node_id.clone(),
+        discovered_tx,
+    );
     let known_path = data_dir.join("peers.json");
     let mut peers: BTreeSet<String> = if known_path.exists() {
         serde_json::from_slice(&fs::read(&known_path).context("reading peers.json")?)
@@ -346,6 +462,16 @@ pub async fn start(
         .map(|peer| EndpointId::from_str(peer).context("invalid --peer NodeID"))
         .take(256)
         .collect::<Result<Vec<_>>>()?;
+    for peer in bootstrap {
+        let peer_id = EndpointId::from_str(peer).context("invalid --peer NodeID")?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while address_lookup.get_endpoint_info(peer_id).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("peer {peer} was not found on the local network via mDNS"))?;
+    }
 
     let gossip = Gossip::builder()
         .max_message_size(2 * 1_048_576)
@@ -375,8 +501,42 @@ pub async fn start(
         data_dir: data_dir.to_path_buf(),
         sync_lock: Arc::new(Mutex::new(())),
         router: router.clone(),
+        mdns: mdns.clone(),
+        mdns_service_name,
     };
 
+    let discovered_network = network.clone();
+    tokio::spawn(async move {
+        while let Some(peer_id) = discovered_rx.recv().await {
+            let peer_name = peer_id.to_string();
+            let mut known = discovered_network.peers.lock().await;
+            let was_known = known.contains(&peer_name);
+            if !manual_peers_only {
+                known.insert(peer_name.clone());
+                if let Err(error) =
+                    persist_peers(&discovered_network.data_dir.join("peers.json"), &known)
+                {
+                    eprintln!("Failed to save peers.json: {error:#}");
+                }
+            }
+            drop(known);
+            if manual_peers_only && !was_known {
+                continue;
+            }
+            if let Err(error) = discovered_network
+                .sender
+                .lock()
+                .await
+                .join_peers(vec![peer_id])
+                .await
+            {
+                eprintln!("Failed to join discovered gossip peer: {error:#}");
+            }
+            if let Err(error) = discovered_network.sync_peer(&peer_name).await {
+                eprintln!("Discovered peer synchronization failed: {error:#}");
+            }
+        }
+    });
     let receiver_chain = chain.clone();
     let receiver_network = network.clone();
     let receiver_peers = peers.clone();
@@ -439,18 +599,6 @@ pub async fn start(
                                             }
                                         });
                                     }
-                                }
-
-                                fn persist_peers(
-                                    path: &Path,
-                                    peers: &BTreeSet<String>,
-                                ) -> Result<()> {
-                                    let temp_path = path.with_extension("json.tmp");
-                                    let bytes = serde_json::to_vec_pretty(peers)?;
-                                    fs::write(&temp_path, bytes)
-                                        .context("writing temporary peers list")?;
-                                    fs::rename(&temp_path, path).context("replacing peers.json")?;
-                                    Ok(())
                                 }
                             }
                             Message::Transaction(tx) => {
